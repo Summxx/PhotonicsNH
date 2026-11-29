@@ -1,0 +1,599 @@
+{
+  "lights": {
+    "lamp_plain": {
+      "color": "rgb(1.000, 0.400, 0.100)",
+      "falloff": 0.4,
+      "is_traced": true,
+      "overrides": {
+        "size_1": {
+          "intensity": 18,
+          "radius": 3.0,
+          "blocks": [
+            "*106"
+          ]
+        },
+        "size_2": {
+          "intensity": 27,
+          "radius": 6.0,
+          "blocks": [
+            "*107"
+          ]
+        },
+        "size_3": {
+          "intensity": 36,
+          "radius": 9.0,
+          "blocks": [
+            "*108"
+          ]
+        },
+        "size_4": {
+          "intensity": 45,
+          "radius": 12.0,
+          "blocks": [
+            "*109"
+          ]
+        }
+      }
+    },
+    "lamp_black": {
+      "color": "rgb(0.200, 0.200, 0.200)",
+      "falloff": 0.4,
+      "is_traced": true,
+      "overrides": {
+        "size_1": {
+          "intensity": 18,
+          "radius": 3.0,
+          "blocks": [
+            "*110"
+          ]
+        },
+        "size_2": {
+          "intensity": 27,
+          "radius": 6.0,
+          "blocks": [
+            "*111"
+          ]
+        },
+        "size_3": {
+          "intensity": 36,
+          "radius": 9.0,
+          "blocks": [
+            "*112"
+          ]
+        },
+        "size_4": {
+          "intensity": 45,
+          "radius": 12.0,
+          "blocks": [
+            "*113"
+          ]
+        }
+      }
+    },
+    "lamp_blue": {
+      "color": "rgb(0.000, 0.259, 1.000)",
+      "falloff": 0.4,
+      "is_traced": true,
+      "overrides": {
+        "size_1": {
+          "intensity": 18,
+          "radius": 3.0,
+          "blocks": [
+            "*114"
+          ]
+        },
+        "size_2": {
+          "intensity": 27,
+          "radius": 6.0,
+          "blocks": [
+            "*115"
+          ]
+        },
+        "size_3": {
+          "intensity": 36,
+          "radius": 9.0,
+          "blocks": [
+            "*116"
+          ]
+        },
+        "size_4": {
+          "intensity": 45,
+          "radius": 12.0,
+          "blocks": [
+            "*117"
+          ]
+        }
+      }
+    },
+    "lamp_brown": {
+      "color": "rgb(0.459, 0.263, 0.149)",
+      "falloff": 0.4,
+      "is_traced": true,
+      "overrides": {
+        "size_1": {
+          "intensity": 18,
+          "radius": 3.0,
+          "blocks": [
+            "*118"
+          ]
+        },
+        "size_2": {
+          "intensity": 27,
+          "radius": 6.0,
+          "blocks": [
+            "*119"
+          ]
+        },
+        "size_3": {
+          "intensity": 36,
+          "radius": 9.0,
+          "blocks": [
+            "*120"
+          ]
+        },
+        "size_4": {
+          "intensity": 45,
+          "radius": 12.0,
+          "blocks": [
+            "*121"
+          ]
+        }
+      }
+    },
+    "lamp_cyan": {
+      "color": "rgb(0.000, 0.839, 0.839)",
+      "falloff": 0.4,
+      "is_traced": true,
+      "overrides": {
+        "size_1": {
+          "intensity": 18,
+          "radius": 3.0,
+          "blocks": [
+            "*122"
+          ]
+        },
+        "size_2": {
+          "intensity": 27,
+          "radius": 6.0,
+          "blocks": [
+            "*123"
+          ]
+        },
+        "size_3": {
+          "intensity": 36,
+          "radius": 9.0,
+          "blocks": [
+            "*124"
+          ]
+        },
+        "size_4": {
+          "intensity": 45,
+          "radius": 12.0,
+          "blocks": [
+            "*125"
+          ]
+        }
+      }
+    },
+    "lamp_gray": {
+      "color": "rgb(0.329, 0.357, 0.388)",
+      "falloff": 0.4,
+      "is_traced": true,
+      "overrides": {
+        "size_1": {
+          "intensity": 18,
+          "radius": 3.0,
+          "blocks": [
+            "*126"
+          ]
+        },
+        "size_2": {
+          "intensity": 27,
+          "radius": 6.0,
+          "blocks": [
+            "*127"
+          ]
+        },
+        "size_3": {
+          "intensity": 36,
+          "radius": 9.0,
+          "blocks": [
+            "*128"
+          ]
+        },
+        "size_4": {
+          "intensity": 45,
+          "radius": 12.0,
+          "blocks": [
+            "*129"
+          ]
+        }
+      }
+    },
+    "lamp_green": {
+      "color": "rgb(0.263, 0.451, 0.000)",
+      "falloff": 0.4,
+      "is_traced": true,
+      "overrides": {
+        "size_1": {
+          "intensity": 18,
+          "radius": 3.0,
+          "blocks": [
+            "*130"
+          ]
+        },
+        "size_2": {
+          "intensity": 27,
+          "radius": 6.0,
+          "blocks": [
+            "*131"
+          ]
+        },
+        "size_3": {
+          "intensity": 36,
+          "radius": 9.0,
+          "blocks": [
+            "*132"
+          ]
+        },
+        "size_4": {
+          "intensity": 45,
+          "radius": 12.0,
+          "blocks": [
+            "*133"
+          ]
+        }
+      }
+    },
+    "lamp_light_blue": {
+      "color": "rgb(0.153, 0.686, 1.000)",
+      "falloff": 0.4,
+      "is_traced": true,
+      "overrides": {
+        "size_1": {
+          "intensity": 18,
+          "radius": 3.0,
+          "blocks": [
+            "*134"
+          ]
+        },
+        "size_2": {
+          "intensity": 27,
+          "radius": 6.0,
+          "blocks": [
+            "*135"
+          ]
+        },
+        "size_3": {
+          "intensity": 36,
+          "radius": 9.0,
+          "blocks": [
+            "*136"
+          ]
+        },
+        "size_4": {
+          "intensity": 45,
+          "radius": 12.0,
+          "blocks": [
+            "*137"
+          ]
+        }
+      }
+    },
+    "lamp_light_gray": {
+      "color": "rgb(0.631, 0.627, 0.624)",
+      "falloff": 0.4,
+      "is_traced": true,
+      "overrides": {
+        "size_1": {
+          "intensity": 18,
+          "radius": 3.0,
+          "blocks": [
+            "*138"
+          ]
+        },
+        "size_2": {
+          "intensity": 27,
+          "radius": 6.0,
+          "blocks": [
+            "*139"
+          ]
+        },
+        "size_3": {
+          "intensity": 36,
+          "radius": 9.0,
+          "blocks": [
+            "*140"
+          ]
+        },
+        "size_4": {
+          "intensity": 45,
+          "radius": 12.0,
+          "blocks": [
+            "*141"
+          ]
+        }
+      }
+    },
+    "lamp_lime": {
+      "color": "rgb(0.439, 0.890, 0.000)",
+      "falloff": 0.4,
+      "is_traced": true,
+      "overrides": {
+        "size_1": {
+          "intensity": 18,
+          "radius": 3.0,
+          "blocks": [
+            "*142"
+          ]
+        },
+        "size_2": {
+          "intensity": 27,
+          "radius": 6.0,
+          "blocks": [
+            "*143"
+          ]
+        },
+        "size_3": {
+          "intensity": 36,
+          "radius": 9.0,
+          "blocks": [
+            "*144"
+          ]
+        },
+        "size_4": {
+          "intensity": 45,
+          "radius": 12.0,
+          "blocks": [
+            "*145"
+          ]
+        }
+      }
+    },
+    "lamp_magenta": {
+      "color": "rgb(0.757, 0.098, 0.812)",
+      "falloff": 0.4,
+      "is_traced": true,
+      "overrides": {
+        "size_1": {
+          "intensity": 18,
+          "radius": 3.0,
+          "blocks": [
+            "*146"
+          ]
+        },
+        "size_2": {
+          "intensity": 27,
+          "radius": 6.0,
+          "blocks": [
+            "*147"
+          ]
+        },
+        "size_3": {
+          "intensity": 36,
+          "radius": 9.0,
+          "blocks": [
+            "*148"
+          ]
+        },
+        "size_4": {
+          "intensity": 45,
+          "radius": 12.0,
+          "blocks": [
+            "*149"
+          ]
+        }
+      }
+    },
+    "lamp_orange": {
+      "color": "rgb(1.000, 0.459, 0.000)",
+      "falloff": 0.4,
+      "is_traced": true,
+      "overrides": {
+        "size_1": {
+          "intensity": 18,
+          "radius": 3.0,
+          "blocks": [
+            "*150"
+          ]
+        },
+        "size_2": {
+          "intensity": 27,
+          "radius": 6.0,
+          "blocks": [
+            "*151"
+          ]
+        },
+        "size_3": {
+          "intensity": 36,
+          "radius": 9.0,
+          "blocks": [
+            "*152"
+          ]
+        },
+        "size_4": {
+          "intensity": 45,
+          "radius": 12.0,
+          "blocks": [
+            "*153"
+          ]
+        }
+      }
+    },
+    "lamp_pink": {
+      "color": "rgb(1.000, 0.553, 0.718)",
+      "falloff": 0.4,
+      "is_traced": true,
+      "overrides": {
+        "size_1": {
+          "intensity": 18,
+          "radius": 3.0,
+          "blocks": [
+            "*154"
+          ]
+        },
+        "size_2": {
+          "intensity": 27,
+          "radius": 6.0,
+          "blocks": [
+            "*155"
+          ]
+        },
+        "size_3": {
+          "intensity": 36,
+          "radius": 9.0,
+          "blocks": [
+            "*156"
+          ]
+        },
+        "size_4": {
+          "intensity": 45,
+          "radius": 12.0,
+          "blocks": [
+            "*157"
+          ]
+        }
+      }
+    },
+    "lamp_purple": {
+      "color": "rgb(0.569, 0.000, 1.000)",
+      "falloff": 0.4,
+      "is_traced": true,
+      "overrides": {
+        "size_1": {
+          "intensity": 18,
+          "radius": 3.0,
+          "blocks": [
+            "*158"
+          ]
+        },
+        "size_2": {
+          "intensity": 27,
+          "radius": 6.0,
+          "blocks": [
+            "*159"
+          ]
+        },
+        "size_3": {
+          "intensity": 36,
+          "radius": 9.0,
+          "blocks": [
+            "*160"
+          ]
+        },
+        "size_4": {
+          "intensity": 45,
+          "radius": 12.0,
+          "blocks": [
+            "*161"
+          ]
+        }
+      }
+    },
+    "lamp_red": {
+      "color": "rgb(0.859, 0.000, 0.000)",
+      "falloff": 0.4,
+      "is_traced": true,
+      "overrides": {
+        "size_1": {
+          "intensity": 18,
+          "radius": 3.0,
+          "blocks": [
+            "*162"
+          ]
+        },
+        "size_2": {
+          "intensity": 27,
+          "radius": 6.0,
+          "blocks": [
+            "*163"
+          ]
+        },
+        "size_3": {
+          "intensity": 36,
+          "radius": 9.0,
+          "blocks": [
+            "*164"
+          ]
+        },
+        "size_4": {
+          "intensity": 45,
+          "radius": 12.0,
+          "blocks": [
+            "*165"
+          ]
+        }
+      }
+    },
+    "lamp_white": {
+      "color": "rgb(1.000, 1.000, 1.000)",
+      "falloff": 0.4,
+      "is_traced": true,
+      "overrides": {
+        "size_1": {
+          "intensity": 18,
+          "radius": 3.0,
+          "blocks": [
+            "*166"
+          ]
+        },
+        "size_2": {
+          "intensity": 27,
+          "radius": 6.0,
+          "blocks": [
+            "*167"
+          ]
+        },
+        "size_3": {
+          "intensity": 36,
+          "radius": 9.0,
+          "blocks": [
+            "*168"
+          ]
+        },
+        "size_4": {
+          "intensity": 45,
+          "radius": 12.0,
+          "blocks": [
+            "*169"
+          ]
+        }
+      }
+    },
+    "lamp_yellow": {
+      "color": "rgb(1.000, 0.878, 0.000)",
+      "falloff": 0.4,
+      "is_traced": true,
+      "overrides": {
+        "size_1": {
+          "intensity": 18,
+          "radius": 3.0,
+          "blocks": [
+            "*170"
+          ]
+        },
+        "size_2": {
+          "intensity": 27,
+          "radius": 6.0,
+          "blocks": [
+            "*171"
+          ]
+        },
+        "size_3": {
+          "intensity": 36,
+          "radius": 9.0,
+          "blocks": [
+            "*172"
+          ]
+        },
+        "size_4": {
+          "intensity": 45,
+          "radius": 12.0,
+          "blocks": [
+            "*173"
+          ]
+        }
+      }
+    }
+  }
+}

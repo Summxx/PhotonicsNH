@@ -1,0 +1,142 @@
+#version 460
+#extension GL_EXT_ray_query : require
+
+// For every pixel of the lighting pass: which lamps of its place of the light grid it sees. A lamp is aimed
+// at the same point of its disk the OpenGL pass takes its attenuation at (ph_aim of shader/LampBlend), and
+// the ray ends where it enters the block of that point, as the ray of the software path does.
+// Written: visible lamps in r and the low 28 bits of g, traced lamps in b and a, by their place in the
+// list; the top four bits of g hold, less one, how many frames the lamps past the fixed ones take turns over.
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 0) uniform accelerationStructureEXT tlas;
+layout(set = 0, binding = 1) uniform sampler2D place;
+layout(set = 0, binding = 2) uniform sampler2D face;
+layout(set = 0, binding = 3, rgba32ui) uniform writeonly uimage2D mask;
+layout(set = 0, binding = 4) readonly buffer Lights { vec4 lights[]; };
+layout(set = 0, binding = 5) readonly buffer Registry { int registry[]; };
+
+layout(push_constant) uniform Push {
+    vec4 shift;  // from the window of the light grid to the space of the structures; w: radius of the disk of a lamp
+    vec4 world;  // world_offset of the passes
+    ivec4 a;     // frame, lights, places of a node, screen pixels a pixel of the pass
+    ivec4 b;     // which screen pixel a pixel of the pass stands for (x, y), size of the screen
+    ivec4 c;     // rays a pixel, lamps traced every frame, flags (1 rows, 2 corners, 4 fade)
+} pc;
+
+const int LAMPS = 60;
+
+float owned(int corners, vec3 f) {
+    float w = 0.0;
+    for (int i = 0; i < 8; i++) {
+        if (((corners >> i) & 1) == 0) continue;
+        w += ((i & 1) != 0 ? f.x : 1.0 - f.x) * ((i & 2) != 0 ? f.y : 1.0 - f.y) * ((i & 4) != 0 ? f.z : 1.0 - f.z);
+    }
+    return w;
+}
+
+vec3 aim(vec3 position, int code, int lamp, int turn, vec3 origin, uvec2 screen) {
+    uint h = screen.x * 1973u + screen.y * 9277u + uint(lamp) * 26699u;
+    h = (h ^ 61u) ^ (h >> 16u);
+    h *= 9u;
+    h ^= h >> 4u;
+    h *= 0x27d4eb2du;
+    h ^= h >> 15u;
+    float u = fract(float(h & 0xffffu) / 65536.0 + float(turn) * 0.7548777);
+    float v = fract(float(h >> 16u) / 65536.0 + float(turn) * 0.5698403);
+    vec3 centre = floor(position) + 0.5;
+    int row = code >> 16;
+    if ((pc.c.z & 1) != 0 && (row & 3) != 0) {
+        float w = fract(float((h * 0x9e3779b9u) >> 16u) / 65536.0 + float(turn) * 0.6180340);
+        centre[(row & 3) - 1] += floor(w * float(((row >> 2) & 31) + 1)) - float((row >> 7) & 31);
+    }
+    vec3 dir = centre - origin;
+    vec3 tangent = normalize(cross(dir, normalize(vec3(0.0, 1.0, 1.0))));
+    vec3 bitangent = normalize(cross(tangent, dir));
+    float radius = pc.shift.w * sqrt(u);
+    float angle = v * 6.2831853;
+    return centre + radius * (cos(angle) * tangent + sin(angle) * bitangent);
+}
+
+void main() {
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 size = imageSize(mask);
+    if (px.x >= size.x || px.y >= size.y) return;
+    vec4 at = texelFetch(place, px, 0);
+    vec3 node = floor(at.xyz / 8.0);
+    // written so that a place that is not a number fails it
+    bool inside = at.w > 0.0 && at.w < 8.0 && all(greaterThanEqual(node, vec3(0.0))) && all(lessThan(node, vec3(64.0)));
+    if (!inside || pc.a.y <= 0) {
+        imageStore(mask, px, uvec4(0u));
+        return;
+    }
+    vec3 rt = at.xyz;
+    vec3 n = texelFetch(face, px, 0).xyz;
+    vec3 origin = rt + n * at.w;
+    int base = (1 + pc.a.z) * int(node.y * 4096.0 + node.z * 64.0 + node.x);
+    int count = clamp(registry[base], 0, min(pc.a.z, LAMPS));
+    vec3 f = fract(rt / 8.0);
+    bool rows = (pc.c.z & 1) != 0, corners = (pc.c.z & 2) != 0, fade = (pc.c.z & 4) != 0;
+    uvec2 screen = pc.a.w > 1 ? uvec2(min(px * pc.a.w + pc.b.xy, pc.b.zw - 1)) : uvec2(px);
+
+    // the lamps that can light the pixel: of some weight here, not behind its surface, within their reach
+    uvec2 useful = uvec2(0u);
+    int wanted = 0;
+    for (int i = 0; i < count; i++) {
+        int entry = registry[base + 1 + i];
+        int lamp = corners ? entry & 0xffff : entry;
+        if (lamp < 0 || lamp >= pc.a.y) continue;
+        if (corners && owned(entry >> 16, f) <= 0.0) continue;
+        vec4 where = lights[lamp * 3];
+        vec3 to = where.xyz - pc.world.xyz - origin;
+        int code = floatBitsToInt(where.w);
+        float half_row = rows && ((code >> 16) & 3) != 0 ? 0.5 * float(((code >> 18) & 31) + 1) : 0.0;
+        if (dot(to, n) < -0.5 - half_row) continue;
+        if (fade && length(to) - half_row - 0.9 > lights[lamp * 3 + 2].w) continue;
+        useful[i >> 5] |= 1u << uint(i & 31);
+        wanted++;
+    }
+
+    // more of them than rays: the first of the list every frame, the others in turn
+    int fixed_lamps = min(pc.c.y, pc.c.x), turns = 1;
+    if (wanted > pc.c.x) turns = clamp((wanted - fixed_lamps + pc.c.x - fixed_lamps - 1) / max(pc.c.x - fixed_lamps, 1), 1, 16);
+    uint spread = uint(px.x) * 0x9e3779b1u + uint(px.y) * 0x85ebca77u;
+    spread ^= spread >> 15u;
+    int phase = int((uint(pc.a.x) + (spread >> 8u)) % uint(turns));
+
+    uvec2 traced = uvec2(0u), visible = uvec2(0u);
+    int rank = 0;
+    for (int i = 0; i < count; i++) {
+        uint bit = 1u << uint(i & 31);
+        if ((useful[i >> 5] & bit) == 0u) continue;
+        int r = rank++;
+        if (r >= fixed_lamps && (r - fixed_lamps) % turns != phase) continue;
+        traced[i >> 5] |= bit;
+        int entry = registry[base + 1 + i];
+        int lamp = corners ? entry & 0xffff : entry;
+        vec4 where = lights[lamp * 3];
+        vec3 target = aim(where.xyz - pc.world.xyz, floatBitsToInt(where.w), lamp, pc.a.x & 1023, origin, screen);
+        if (floor(target) == floor(rt)) {
+            visible[i >> 5] |= bit;
+            continue;
+        }
+        vec3 to = target - origin;
+        float far = length(to);
+        if (dot(to, n) <= 0.0 || (fade && far >= lights[lamp * 3 + 2].w)) continue;
+        vec3 dir = to / far;
+        // where the ray enters the block of the target
+        vec3 lo = floor(target), inv = 1.0 / dir;
+        vec3 t0 = (lo - origin) * inv, t1 = (lo + 1.0 - origin) * inv;
+        vec3 near = min(t0, t1);
+        float enter = max(max(near.x, near.y), near.z);
+        bool seen = true;
+        if (enter > 0.002) {
+            rayQueryEXT q;
+            rayQueryInitializeEXT(q, tlas, gl_RayFlagsOpaqueEXT | gl_RayFlagsTerminateOnFirstHitEXT, 0xFF, origin + pc.shift.xyz, 0.0, dir, enter - 0.001);
+            while (rayQueryProceedEXT(q)) {}
+            seen = rayQueryGetIntersectionTypeEXT(q, true) == gl_RayQueryCommittedIntersectionNoneEXT;
+        }
+        if (seen) visible[i >> 5] |= bit;
+    }
+    imageStore(mask, px, uvec4(visible.x, visible.y | (uint(turns - 1) << 28u), traced.x, traced.y));
+}

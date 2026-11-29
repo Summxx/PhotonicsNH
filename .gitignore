@@ -1,0 +1,12 @@
+.gradle
+/build/
+/run/
+/libs/
+/bin/
+/.idea/
+/.vscode/
+/eclipse/
+.classpath
+.project
+.settings
+/refs/

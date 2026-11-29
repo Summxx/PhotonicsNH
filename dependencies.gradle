@@ -1,0 +1,17 @@
+// angelica-2.2.43.jar and gtnhlib-0.11.54.jar from a GTNH 2.9 mods folder, see README (Building)
+def instanceMods = providers.gradleProperty('photonicsInstanceMods').getOrElse(file('libs').absolutePath)
+
+dependencies {
+    // released jars: Angelica relocates its libraries, so the mixins must compile against it
+    compileOnly(files("${instanceMods}/angelica-2.2.43.jar"))
+    compileOnly(files("${instanceMods}/gtnhlib-0.11.54.jar"))
+    // what GTNHLib deploys at run time
+    compileOnly('it.unimi.dsi:fastutil:8.5.18') { transitive = false }
+    compileOnly('org.joml:joml:1.10.8') { transitive = false }
+    // base class of Angelica's records in its Java 8 class files, only needed to compile against them
+    compileOnly('xyz.wagyourtail.jvmdowngrader:jvmdowngrader-java-api:1.3.5:downgraded-8') { transitive = false }
+
+    testImplementation(platform('org.junit:junit-bom:5.11.4'))
+    testImplementation('org.junit.jupiter:junit-jupiter')
+    testRuntimeOnly('org.junit.platform:junit-platform-launcher')
+}

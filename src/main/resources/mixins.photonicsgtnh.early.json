@@ -1,0 +1,10 @@
+{
+  "required": true,
+  "minVersion": "0.8.3-GTNH",
+  "package": "obs07.photonics.mixins.early",
+  "target": "@env(DEFAULT)",
+  "compatibilityLevel": "JAVA_8",
+  "injectors": {
+    "defaultRequire": 1
+  }
+}

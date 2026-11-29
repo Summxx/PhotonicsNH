@@ -1,0 +1,16 @@
+[
+  {
+    "modid": "${modId}",
+    "name": "${modName}",
+    "description": "Voxel ray tracing data for shaderpacks that support Photonics, for Angelica on 1.7.10. Needs the official Photonics 0.3.4 jar in <game folder>/photonics/.",
+    "version": "${modVersion}",
+    "mcversion": "${minecraftVersion}",
+    "url": "",
+    "updateUrl": "",
+    "authorList": ["OBS07"],
+    "credits": "Photonics by Redi2Go and Essentuan. This mod contains none of its files.",
+    "logoFile": "",
+    "screenshots": [],
+    "dependencies": []
+  }
+]

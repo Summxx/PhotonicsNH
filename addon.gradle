@@ -1,0 +1,67 @@
+tasks.named('test', Test) {
+    useJUnitPlatform()
+    maxHeapSize = '1G'
+    testLogging {
+        events 'failed', 'skipped'
+        exceptionFormat 'full'
+        showStandardStreams = true
+    }
+}
+
+// The classes that use Vulkan are compiled apart, against LWJGL 3 as the game runs it, into a jar of their
+// own: it goes into the jar of the mod with the Vulkan bindings (see runtime/RayLoader).
+// lwjgl-3.4.3.jar and lwjgl-opengl-3.4.3.jar (LWJGL 3 as lwjgl3ify runs it), see README (Building)
+def lwjglLibraries = providers.gradleProperty('photonicsLibraries').getOrElse(file('libs').absolutePath)
+def vkClasspath = files(
+    "${lwjglLibraries}/lwjgl-3.4.3.jar",
+    "${lwjglLibraries}/lwjgl-opengl-3.4.3.jar",
+    'lib/lwjgl-vulkan-3.4.3.jar')
+def vkOut = layout.buildDirectory.dir('vk/classes')
+def spvOut = layout.buildDirectory.dir('vk/spv/obs07/photonics/vk')
+def javaHome = System.getProperty('java.home')
+
+tasks.register('compileVk', Exec) {
+    dependsOn tasks.named('compileJava')
+    def sources = fileTree('src/vk/java') { include '**/*.java' }
+    def mainClasses = layout.buildDirectory.dir('classes/java/main')
+    inputs.files(sources)
+    inputs.files(vkClasspath)
+    inputs.dir(mainClasses)
+    outputs.dir(vkOut)
+    def out = vkOut.get().asFile
+    def cp = (vkClasspath.files + [mainClasses.get().asFile]).join(File.pathSeparator)
+    def list = sources.files.collect { it.absolutePath }
+    doFirst {
+        out.deleteDir()
+        out.mkdirs()
+    }
+    commandLine([javaHome + '/bin/javac', '--release', '17', '-nowarn', '-Xlint:-options', '-d', out.absolutePath, '-cp', cp] + list)
+}
+
+tasks.register('compileSpv', Exec) {
+    def source = file('src/vk/glsl/shadow.comp')
+    inputs.file(source)
+    outputs.dir(spvOut)
+    def out = spvOut.get().asFile
+    doFirst { out.mkdirs() }
+    commandLine('glslangValidator', '--target-env', 'vulkan1.2', '--quiet', '-o', new File(out, 'shadow.spv').absolutePath, source.absolutePath)
+}
+
+tasks.register('vkJar', Jar) {
+    dependsOn tasks.named('compileVk'), tasks.named('compileSpv')
+    archiveFileName = 'photonics-vk.jar'
+    destinationDirectory = layout.buildDirectory.dir('vk')
+    from(vkOut)
+    from(layout.buildDirectory.dir('vk/spv'))
+    preserveFileTimestamps = false
+    reproducibleFileOrder = true
+}
+
+tasks.named('processResources') {
+    from(tasks.named('vkJar')) { into 'META-INF/photonics' }
+    from('lib/lwjgl-vulkan-3.4.3.jar') {
+        into 'META-INF/photonics'
+        rename { 'lwjgl-vulkan.jar' }
+    }
+    from('lib/LWJGL-LICENSE.txt') { into 'META-INF/photonics' }
+}
