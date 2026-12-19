@@ -114,6 +114,9 @@ Everything is in `photonics/photonics.properties`, written on first launch with 
 <details>
 <summary><b>Changelog</b></summary>
 
+### Photonics NH 0.2.1
+- Works with Angelica 2.2.54 and newer (crashed on start: the shader preprocessor got a new parameter)
+
 ### Photonics NH 0.2.0
 - Works with Angelica 2.2.48+ again, vertex pulling no longer has to be turned off
 - Faster loading: Cliffs of Greg 129 s → 56 s cold, pack reload 35 s → 12 s
