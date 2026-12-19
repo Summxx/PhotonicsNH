@@ -12,6 +12,7 @@ import org.joml.Vector3d;
 import org.joml.Vector3f;
 
 import com.google.common.collect.ImmutableSet;
+import com.gtnewhorizons.angelica.glsm.backend.BackendManager;
 import com.gtnewhorizons.angelica.rendering.RenderingState;
 
 import net.coderbot.iris.Iris;
@@ -29,6 +30,7 @@ import obs07.photonics.hooks.RenderHooks;
 import obs07.photonics.hooks.ShaderHooks;
 import obs07.photonics.rt.Layout;
 import obs07.photonics.rt.LookCache;
+import obs07.photonics.rt.Pace;
 import obs07.photonics.shader.Directives;
 import obs07.photonics.shader.LightDefs;
 import obs07.photonics.shader.Tuning;
@@ -38,7 +40,8 @@ public final class Engine {
 
     public static final Engine INSTANCE = new Engine();
 
-    // time allowed per frame on the render thread: a tenth of a frame for sections, within these bounds
+    // time allowed per frame on the render thread: a tenth of a frame for sections, within these bounds;
+    // more while the structure fills (see sectionBudget)
     private static final long MIN_SECTION_BUDGET = 1_500_000L, MAX_SECTION_BUDGET = 5_000_000L;
     private static final long FIXED_SECTION_BUDGET = Math.round(Double.parseDouble(System.getProperty("photonics.budgetMs", "0")) * 1e6);
     private static final long MODEL_BUDGET = 1_500_000L;
@@ -46,6 +49,10 @@ public final class Engine {
     // lights kept for the lighting pass, instead of the number the pack asks for
     private static final int MAX_LIGHTS = Integer.getInteger("photonics.maxLights", 0);
     private static final int MAX_BACKLOG = 96;
+    // -Dphotonics.timeAlways=true: the parts of a frame are also timed for a pack that does not use the mod
+    private static final boolean TIME_ALWAYS = Boolean.getBoolean("photonics.timeAlways");
+    // -Dphotonics.logSeconds: time between two reports in the log
+    private static final long LOG_MILLIS = Math.max(1, Integer.getInteger("photonics.logSeconds", 15)) * 1000L;
 
     private final int maxSections = Math.max(256, Math.min(16384, Integer.getInteger("photonics.maxSections", 16384)));
     private final Map<Object, Directives> pipelines = Collections.synchronizedMap(new WeakHashMap<Object, Directives>());
@@ -54,10 +61,10 @@ public final class Engine {
     private final CacheStore store = new CacheStore(cache);
     private final SectionTracker tracker = new SectionTracker(cache);
     private final StateRegistry states = new StateRegistry();
-    private final ModelBuilder models = new ModelBuilder();
+    private final ModelBuilder models = new ModelBuilder(perf);
     private final Resolver resolver = new Resolver(states, models, tracker, perf, cache);
     private int paletteSlots = Layout.PALETTE_SLOTS;
-    private long lastFrame, frameNanos = 25_000_000L;
+    private long lastFrame, frameNanos = 25_000_000L, modNanos;
     private final GpuStore gpu = new GpuStore();
     private final LightStore lamps = new LightStore(tracker.lights);
     private boolean lampsActive;
@@ -68,6 +75,7 @@ public final class Engine {
     private LightDefs lightDefs = LightDefs.EMPTY;
     private int[] lightLevelIds;
     private boolean failed;
+    private boolean nothingLeftLogged;
 
     // values of the structure currently on the GPU
     private volatile double offsetX, offsetY, offsetZ;
@@ -196,6 +204,11 @@ public final class Engine {
         } else if (withLamps && !ShaderHooks.lampsBlocked()) {
             ShaderHooks.blockLamps(what);
             message = "Photonics lamp light is switched off (" + what + "): reloading the pack without it";
+        } else if (ShaderHooks.giBlocked()) {
+            // nothing is left to give up: reloading again would only loop
+            if (!nothingLeftLogged) Boot.LOG.error("Photonics passes still fail with everything switched off ({}), the pack is left as it is", what);
+            nothingLeftLogged = true;
+            return;
         } else {
             ShaderHooks.blockGi(what);
             message = "Photonics indirect light is switched off (" + what + "): reloading the pack with reflections only";
@@ -264,7 +277,7 @@ public final class Engine {
     private static final org.joml.Vector2i NONE = new org.joml.Vector2i();
 
     public void mark(String part) {
-        if (active != null && !failed) frames.mark(part);
+        if ((active != null || TIME_ALWAYS) && !failed) frames.mark(part);
     }
 
     private Passes passes() {
@@ -416,10 +429,12 @@ public final class Engine {
     // keepLooks: the looks captured so far still hold and come back from the cache
     private boolean clearCache;
 
-    // what a fill of the structure costs, reported once when no section waits any more
+    // fill report once nothing new waited for FILL_QUIET, again when late sections waited over FILL_WAVE
+    private static final long FILL_QUIET = 5_000_000_000L, FILL_WAVE = 5_000_000_000L;
     private long waitNanos, longestWait;
     private long fillStart, fillScan, fillTurn, fillCopy, fillCopies, fillWait, fillGc, fillLights;
-    private boolean fillReported = true;
+    private long fillSeen, fillBusy, fillLastBusy, fillWave;
+    private boolean fillReported = true, fillFirst;
 
     private static long gcMillis() {
         long sum = 0;
@@ -439,22 +454,38 @@ public final class Engine {
         longestWait = 0;
         fillGc = gcMillis();
         fillLights = lamps.busyNanos;
+        fillSeen = fillLastBusy = fillStart;
+        fillBusy = fillWave = 0;
         fillReported = false;
+        fillFirst = true;
     }
 
-    private void fillReport() {
-        if (fillReported || tracker.pending() > 0 || sections == 0) return;
+    private void fillReport(long now) {
+        long step = Math.min(now - fillSeen, 100_000_000L);
+        fillSeen = now;
+        if (tracker.loading() || compiler.backlog() > 0) {
+            if (fillReported) {
+                fillReported = false;
+                fillWave = fillBusy;
+            }
+            fillBusy += step;
+            fillLastBusy = now;
+            return;
+        }
+        if (fillReported || sections == 0 || now - fillLastBusy < FILL_QUIET) return;
         fillReported = true;
-        double seconds = (System.nanoTime() - fillStart) / 1e9;
+        if (!fillFirst && fillBusy - fillWave < FILL_WAVE) return;
+        fillFirst = false;
         long copies = tracker.timedCopies - fillCopies;
         Boot.LOG.info(String.format(Locale.ROOT,
-            "Photonics fill: %d sections in %.1f s; captures %d (%.0f us each, %.1f s); copies %d (%.0f us each without their captures); on the render thread: "
+            "Photonics fill: %d sections in %.1f s (sections waited for %.1f s of them); captures %d (%.0f us each, %.1f s); "
+                + "copies %d (%.0f us each without their captures); on the render thread: "
                 + "queue scans %.0f ms, palette turns %.0f ms, waits for the tracker %.1f ms (longest %.1f ms); garbage collection %d ms; "
-                + "light thread busy %.1f s",
-            sections, seconds, perf.captures, perf.captureMicros(), perf.captureNanos / 1e9, copies,
+                + "light thread busy %.1f s; steps: %s",
+            sections, (fillLastBusy - fillStart) / 1e9, fillBusy / 1e9, perf.captures, perf.captureMicros(), perf.captureNanos / 1e9, copies,
             copies == 0 ? 0 : (tracker.copyNanos - fillCopy) / 1e3 / copies,
             (tracker.scanNanos - fillScan) / 1e6, (tracker.turnNanos - fillTurn) / 1e6, (waitNanos - fillWait) / 1e6, longestWait / 1e6,
-            gcMillis() - fillGc, (lamps.busyNanos - fillLights) / 1e9));
+            gcMillis() - fillGc, (lamps.busyNanos - fillLights) / 1e9, perf.kinds()));
     }
 
     private void restart(boolean keepLooks) {
@@ -586,6 +617,7 @@ public final class Engine {
         Directives directives = pipelines.get(pipeline);
         if (directives == null || !directives.isEnabled()) {
             if (active != null) deactivate();
+            if (TIME_ALWAYS) idleFrame();
             return;
         }
         World world = Minecraft.getMinecraft().theWorld;
@@ -601,8 +633,9 @@ public final class Engine {
         long frameStart = System.nanoTime();
         if (lastFrame != 0) frameNanos += (Math.min(frameStart - lastFrame, 100_000_000L) - frameNanos) / 16;
         lastFrame = frameStart;
-        long sectionBudget = FIXED_SECTION_BUDGET > 0 ? FIXED_SECTION_BUDGET
-            : Math.max(MIN_SECTION_BUDGET, Math.min(MAX_SECTION_BUDGET, frameNanos / 10));
+        boolean filling = tracker.loading();
+        long sectionBudget = sectionBudget(filling);
+        compiler.batchSections(filling ? Tuning.fillBatch : Compiler.SECTIONS_PER_BATCH);
 
         Vector3d camera = RenderingState.INSTANCE.getCameraPosition();
         int cameraX = (int) Math.floor(camera.x), cameraY = (int) Math.floor(camera.y), cameraZ = (int) Math.floor(camera.z);
@@ -610,15 +643,17 @@ public final class Engine {
         tracker.origin(originX, originY, originZ, compiler);
         compiler.origin(originX, originY, originZ);
         tracker.recheckNanos = (long) ((Tuning.recheckMs > 0f ? Tuning.recheckMs : 1f) * 1e6f);
+        resolver.tesr.frame();
         long drainAsked = System.nanoTime();
         tracker.drain(world, resolver, compiler, cameraX, cameraY, cameraZ, sectionBudget, MAX_BACKLOG);
+        resolver.tesr.wake(tracker);
         // how long the render thread waited for the tracker (another thread holding it)
         long waited = Math.max(0, tracker.drainEntered - drainAsked);
         if (tracker.drainEntered >= drainAsked) {
             waitNanos += waited;
             longestWait = Math.max(longestWait, waited);
         }
-        fillReport();
+        fillReport(System.nanoTime());
         if (reloadReport) {
             // the renderer makes its sections again inside the reload: by now they are back
             reloadReport = false;
@@ -673,16 +708,14 @@ public final class Engine {
             resolver.variants.report(batch.palette);
             warn();
         }
-        gpu.bind(Bindings.current());
-        if (lampsActive) lamps.bind(Bindings.current());
         if (lampsActive && bake.created()) {
             bake.useFile(store.bakeFile());
             // the places of the file are checked once everything is copied, rechecked against the world and lit
             bake.check(tracker.pending() == 0 && tracker.toRecheck() == 0 && lamps.idle(), System.nanoTime());
             // the window the lighting pass reads the structure in
             bake.frame((int) offsetX, (int) offsetY, (int) offsetZ);
-            bake.bind(Bindings.current()[5], Bindings.current()[6]);
         }
+        bindBlocks();
         // passes that are built but never drawn would leave the pack without its ambient light
         if (giPasses.containsKey(pipeline) && !giRunning && !giHooked && ++framesWithoutGi > 200) {
             passesFailed(directives.lampsTraced, "its passes are never asked to draw", null);
@@ -699,6 +732,7 @@ public final class Engine {
         }
         perf.stage(2);
         perf.endFrame();
+        modNanos += (Math.min(System.nanoTime() - frameStart, 100_000_000L) - modNanos) / 16;
         frames.mark("sky");
         long now = System.currentTimeMillis();
         if (now - lastRoll >= 2000 || now < lastRoll) {
@@ -709,6 +743,28 @@ public final class Engine {
             if (passes != null && passes.timer() != null) passes.timer().roll();
         }
         log();
+    }
+
+    // section time this frame: fill.share while new sections wait, else a tenth (of the frame minus the mod's time)
+    private long sectionBudget(boolean filling) {
+        if (FIXED_SECTION_BUDGET > 0) return FIXED_SECTION_BUDGET;
+        float share = Tuning.fillShare;
+        if (!filling || share <= 0.1f) return Math.max(MIN_SECTION_BUDGET, Math.min(MAX_SECTION_BUDGET, frameNanos / 10));
+        if (Tuning.fillGuiShare > share && Minecraft.getMinecraft().currentScreen != null) share = Tuning.fillGuiShare;
+        return Pace.fillBudget(share, frameNanos, modNanos, MIN_SECTION_BUDGET, (long) (Tuning.fillCapMs * 1e6f));
+    }
+
+    // the pack does not use the mod: only the parts of its frame are timed
+    private void idleFrame() {
+        frames.begin("sky");
+        long now = System.currentTimeMillis();
+        if (now - lastRoll >= 2000 || now < lastRoll) {
+            lastRoll = now;
+            frames.roll();
+        }
+        if (now - lastLog < LOG_MILLIS) return;
+        lastLog = now;
+        Boot.LOG.info("Photonics frame: " + frames.report() + "; the pack does not use the mod");
     }
 
     private void buildModels() {
@@ -750,7 +806,7 @@ public final class Engine {
 
     private void log() {
         long now = System.currentTimeMillis();
-        if (now - lastLog < 15000) return;
+        if (now - lastLog < LOG_MILLIS) return;
         double seconds = Math.max(1.0, (now - lastLog) / 1000.0);
         blockUpdateRate = (tracker.blockUpdates - loggedBlockUpdates) / seconds;
         lightUpdateRate = (tracker.lightUpdates - loggedLightUpdates) / seconds;
@@ -829,12 +885,12 @@ public final class Engine {
             "Photonics detail: longest frame %.1f ms (%s), slowest step: %s; updates per second: %.0f block, %.0f light, %.1f section copies; "
                 + "%d copies (%d unchanged and not sent), %d captures (%.0f us each, %d failed, %d reused), %d blocks frozen for changing look too often; "
                 + "most looks: %s; modes simple %d, probing %d, tile %d, context %d, box %d; "
-                + "%d tile entity renderers drew nothing, %d skipped (kinds given up: %s), %d looks made, %d retired, %d waiting models, %d MiB sent in %d batches, compiler %d ms, %d block bindings; "
+                + "%d tile entity renderers drew nothing, %d skipped (kinds given up: %s), read back %s, %d looks made, %d retired, %d waiting models, %d MiB sent in %d batches, compiler %d ms, %d block bindings; "
                 + "cache: %d sections and %d looks kept (%d KiB, %d + %d from the file), %d sections taken, %d refused, %d looks taken (%d models rebuilt), %d rechecked, %d differed, %d to recheck%s; "
                 + "blocks sent to capture: %d never captured, %d changed, %d named by the cache without a model (%d kept while loading; changed: %d no cache section, %d not in it, %d not listed, %d other block, %d resolved, %d never resolved, %d while loading); %d renderer reloads, %d sections dropped after the last; "
                 + "gpu: %s; lamps: %s; lights from emissive textures: %d kinds, from materials: %d kinds; lamp shadows by the graphics card: %s; lamp light kept by place: %s; "
                 + "palette: %d far looks given up for nearer blocks (%d sections taking no new look), %d blocks without room shown as nothing (thin kinds), "
-                + "%d shown as the nearest look (%d looks to choose from, %d refused looks without a near one)",
+                + "%d shown as the nearest look (%d looks to choose from, %d refused looks without a near one); steps: %s",
             perf.peakMs(),
             perf.peakStages(),
             perf.slowestStep(),
@@ -857,6 +913,7 @@ public final class Engine {
             resolver.tesr.drewNothing,
             resolver.tesr.skipped,
             resolver.tesr.silentClasses(),
+            resolver.tesr.reads(),
             resolver.variants.created(),
             resolver.variants.retired(),
             states.pendingModels(),
@@ -901,7 +958,8 @@ public final class Engine {
             resolver.degradedEmpty,
             resolver.approximations,
             resolver.index.size(),
-            resolver.standInMisses);
+            resolver.standInMisses,
+            perf.kinds());
     }
 
     // the uniform code copies what it is given, so one vector per value is enough
@@ -932,6 +990,18 @@ public final class Engine {
 
     public static int[] bindings() {
         return Bindings.current();
+    }
+
+    // on SDL GPU the shadow pass of a voxelizing pack takes binding points 9 and up
+    public void afterShadows() {
+        if (!failed && active != null && BackendManager.RENDER_BACKEND.isSDLGPU()) bindBlocks();
+    }
+
+    private void bindBlocks() {
+        int[] indices = Bindings.current();
+        gpu.bind(indices);
+        if (lampsActive) lamps.bind(indices);
+        if (lampsActive && bake.created()) bake.bind(indices[5], indices[6]);
     }
 
     public int image(int index) {

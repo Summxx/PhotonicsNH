@@ -197,7 +197,7 @@ public final class LightCompiler {
     // Half the lights of a corner are the strongest there, the other half the nearest: strength is counted
     // without walls, so strong lights behind a wall would otherwise take every place from the lamp next door.
     private static Grid corners(int count, int samples, float[] lx, float[] ly, float[] lz, float[] luminance, float[] slope,
-        float[] reach) {
+        float[] reach, int[] byPlace) {
         final int side = NODES + 1, layer = side * side, keep = Math.max(1, samples / 8), nearest = keep / 2, strongest = keep - nearest;
         Grid grid = new Grid();
         grid.lights = new int[Math.max(1024, count * 64)];
@@ -211,7 +211,10 @@ public final class LightCompiler {
         for (int c = 0; c < side; c++) layerStart[c + 1] += layerStart[c];
         int[] layerLights = new int[layerStart[side]];
         int[] fill = Arrays.copyOf(layerStart, side);
-        for (int s = 0; s < count; s++) for (int c = c0[s]; c <= c1[s]; c++) layerLights[fill[c]++] = s;
+        for (int k = 0; k < count; k++) {
+            int s = byPlace[k];
+            for (int c = c0[s]; c <= c1[s]; c++) layerLights[fill[c]++] = s;
+        }
 
         // two layers of corners at a time: under and over a layer of nodes
         float[][] best = { new float[layer * keep], new float[layer * keep] };
@@ -502,6 +505,19 @@ public final class LightCompiler {
             if (fade) list[at + 11] = reach[s];
         }
 
+        // Lights equal for a place (as strong, or as near) are taken in the order of their position: the indices
+        // follow the earlier lists, and the grid must not depend on which lights came first
+        long[] places = Arrays.copyOf(position, count);
+        Arrays.sort(places);
+        int[] byPlace = new int[count];
+        Arrays.fill(byPlace, -1);
+        for (int s = 0; s < count; s++) {
+            int k = Arrays.binarySearch(places, position[s]);
+            while (k > 0 && places[k - 1] == position[s]) k--;
+            while (byPlace[k] >= 0) k++;
+            byPlace[k] = s;
+        }
+
         // the grid, one layer of nodes at a time: each node keeps its brightest lights
         int[] nodeStart = new int[NODES * NODES * NODES + 1];
         int[] nodeLights = new int[Math.max(1024, count * 64)];
@@ -515,7 +531,7 @@ public final class LightCompiler {
         float[] crowded = new float[count];
         Arrays.fill(crowded, Float.MAX_VALUE);
         if (smooth) {
-            Grid grid = corners(count, samples, lx, ly, lz, luminance, slope, reach);
+            Grid grid = corners(count, samples, lx, ly, lz, luminance, slope, reach, byPlace);
             System.arraycopy(grid.start, 0, nodeStart, 0, nodeStart.length);
             nodeLights = grid.lights;
             total = grid.total;
@@ -533,7 +549,10 @@ public final class LightCompiler {
         for (int y = 0; y < NODES; y++) layerStart[y + 1] += layerStart[y];
         int[] layerLights = new int[layerStart[NODES]];
         int[] fill = Arrays.copyOf(layerStart, NODES);
-        for (int s = 0; s < count; s++) for (int y = y0[s]; y <= y1[s]; y++) layerLights[fill[y]++] = s;
+        for (int k = 0; k < count; k++) {
+            int s = byPlace[k];
+            for (int y = y0[s]; y <= y1[s]; y++) layerLights[fill[y]++] = s;
+        }
 
         for (int y = 0; y < NODES; y++) {
             int node = y * ROWS;

@@ -63,9 +63,9 @@ final class GpuTimer {
         for (int i = 0; i < SLOTS; i++) {
             if (!pending[i]) continue;
             if (GL15.glGetQueryObjecti(queries[i][passes], GL15.GL_QUERY_RESULT_AVAILABLE) == 0) continue;
-            long previous = GL33.glGetQueryObjecti64(queries[i][0], GL15.GL_QUERY_RESULT);
+            long previous = GL33.glGetQueryObjectui64(queries[i][0], GL15.GL_QUERY_RESULT);
             for (int p = 0; p < passes; p++) {
-                long now = GL33.glGetQueryObjecti64(queries[i][p + 1], GL15.GL_QUERY_RESULT);
+                long now = GL33.glGetQueryObjectui64(queries[i][p + 1], GL15.GL_QUERY_RESULT);
                 sum[p] += Math.max(0, now - previous);
                 previous = now;
             }

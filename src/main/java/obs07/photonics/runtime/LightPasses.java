@@ -6,6 +6,8 @@ import java.nio.IntBuffer;
 import java.util.function.Supplier;
 
 import org.lwjgl.BufferUtils;
+
+import com.gtnewhorizons.angelica.glsm.backend.BackendManager;
 import org.lwjgl.opengl.GL11;
 import org.lwjgl.opengl.GL12;
 import org.lwjgl.opengl.GL15;
@@ -14,6 +16,7 @@ import org.lwjgl.opengl.GL30;
 
 import com.google.common.collect.ImmutableSet;
 
+import net.coderbot.iris.gl.program.ComputeProgram;
 import net.coderbot.iris.gl.program.Program;
 import net.coderbot.iris.gl.program.ProgramBuilder;
 import net.coderbot.iris.gl.program.ProgramSamplers;
@@ -53,6 +56,10 @@ final class LightPasses implements Passes {
     // drawn after the trace into the lamp targets of the set; place, face and mask are shared with the trace
     final boolean rt;
     private Program lighting, indirect, spread, lampPass;
+    // lamp.split: the indirect rays alone, drawn before the lighting pass, which then traces the lamps alone
+    private Program indirectRays;
+    // on SDL GPU: the image writes of the lighting pass, and the indirect pass, which only writes images
+    private SdlSplit lightingWrites, indirectWrites;
     private final int[] lampBuffers = new int[2];
     private int[] shared;
     // screen pixels per pixel of the lighting pass along an axis, and the pass that takes its lamp light to
@@ -105,26 +112,44 @@ final class LightPasses implements Passes {
         boolean spread = blend && (scale > 1 || Tuning.lampFilter > 0f);
         if (lamps && Engine.INSTANCE.rays.ready(blend)) {
             try {
-                return build(directives, context, flipped, dimension, spread ? scale : 1, spread, true);
+                return build(directives, context, flipped, dimension, spread ? scale : 1, spread, true, false);
             } catch (RuntimeException | Error e) {
                 Engine.INSTANCE.rays.fail("the passes around its trace could not be built", e, false);
             }
         }
         if (spread) {
             try {
-                return build(directives, context, flipped, dimension, scale, true, false);
+                return drawn(directives, context, flipped, dimension, scale, true);
             } catch (RuntimeException | Error e) {
                 Boot.LOG.warn("The smaller lighting pass or the pass that spreads it could not be built, lamps are traced at full size: {}", e.toString());
             }
         }
-        return build(directives, context, flipped, dimension, 1, false, false);
+        return drawn(directives, context, flipped, dimension, 1, false);
+    }
+
+    // the lighting pass that traces the lamps itself: in two programs with lamp.split, else (or when those fail) in one
+    private static LightPasses drawn(Directives directives, ProgramBuildContext context, ImmutableSet<Integer> flipped, int dimension,
+        int scale, boolean spread) {
+        if (Tuning.lampSplit && directives.giActive && directives.lampsTraced && !BackendManager.RENDER_BACKEND.isSDLGPU()) {
+            try {
+                return build(directives, context, flipped, dimension, scale, spread, false, true);
+            } catch (RuntimeException | Error e) {
+                Boot.LOG.warn("lamp.split: the two lighting passes could not be built, one pass instead: {}", e.toString());
+            }
+        }
+        return build(directives, context, flipped, dimension, scale, spread, false, false);
     }
 
     private static LightPasses build(Directives directives, ProgramBuildContext context, ImmutableSet<Integer> flipped, int dimension,
-        int scale, boolean spread, boolean rt) {
+        int scale, boolean spread, boolean rt, boolean split) {
         boolean gi = directives.giActive, lamps = directives.lampsTraced;
         String vertex = ShaderHooks.passSource(directives, ShaderHooks.GI_VERTEX, dimension);
-        String lightingSource = ShaderHooks.passSource(directives, ShaderHooks.GI_LIGHTING, dimension, scale, rt ? ShaderHooks.PLACE : ShaderHooks.WHOLE);
+        String lightingSource = ShaderHooks.passSource(directives, ShaderHooks.GI_LIGHTING, dimension, scale,
+            rt ? ShaderHooks.PLACE : split ? ShaderHooks.LAMPS_ALONE : ShaderHooks.WHOLE);
+        String raySource = split ? ShaderHooks.passSource(directives, ShaderHooks.GI_LIGHTING, dimension, scale, ShaderHooks.INDIRECT_ALONE) : "";
+        if (split && (raySource == null || !raySource.contains("sample_indirect"))) {
+            throw new IllegalStateException("the pass of the indirect rays alone has no indirect rays");
+        }
         String lampSource = rt ? ShaderHooks.passSource(directives, ShaderHooks.GI_LIGHTING, dimension, scale, ShaderHooks.LAMPS) : "";
         if (rt && (lightingSource == null || lampSource == null || !lightingSource.contains("ph_rt_place") || !lampSource.contains("ph_rt_mask"))) {
             throw new IllegalStateException("the statements of the lighting pass the trace takes the place of were not found");
@@ -138,9 +163,16 @@ final class LightPasses implements Passes {
         }
         LightPasses pass = new LightPasses(context, gi, lamps, scale, rt);
         try {
-            pass.lighting = program("photonics_lighting", vertex, lightingSource, context, flipped);
-            if (rt) pass.lampPass = program("photonics_lamps", vertex, lampSource, context, flipped);
-            if (gi) pass.indirect = program("photonics_indirect", vertex, indirectSource, context, flipped);
+            SdlSplit lightingSplit = SdlSplit.of("photonics_lighting", lightingSource);
+            pass.lighting = program("photonics_lighting", vertex, SdlSplit.raster(lightingSplit, lightingSource), context, flipped);
+            // it writes the gi images only with indirect light
+            if (gi && lightingSplit != null) pass.lightingWrites = lightingSplit.build(context, flipped);
+            if (split) pass.indirectRays = program("photonics_indirect_rays", vertex, raySource, context, flipped);
+            if (rt) pass.lampPass = program("photonics_lamps", vertex, SdlSplit.raster(SdlSplit.of("photonics_lamps", lampSource), lampSource),
+                context, flipped);
+            SdlSplit indirectSplit = gi ? SdlSplit.of("photonics_indirect", indirectSource) : null;
+            if (indirectSplit != null) pass.indirectWrites = indirectSplit.build(context, flipped);
+            else if (gi) pass.indirect = program("photonics_indirect", vertex, indirectSource, context, flipped);
             if (spread) pass.spread = program("photonics_spread", vertex, Upsample.source(scale, Tuning.lampFilter, Tuning.lampYoung), context, flipped);
             pass.createQuad();
             pass.timer = new GpuTimer(NAMES.length);
@@ -154,9 +186,25 @@ final class LightPasses implements Passes {
     // as CompositeRenderer builds a program, without the source transformation: these are core profile sources
     static Program program(String name, String vertex, String fragment, ProgramBuildContext context,
         ImmutableSet<Integer> flipped) {
+        ProgramBuilder builder = ProgramBuilder.begin(name, vertex, null, fragment, IrisSamplers.COMPOSITE_RESERVED_TEXTURE_UNITS);
+        inputs(builder, context, flipped);
+        Program program = builder.build();
+        context.customUniforms().mapholderToPass(builder, program);
+        return program;
+    }
+
+    // the compute program SDL GPU runs before a pass that writes images, with the same inputs
+    static ComputeProgram computeProgram(String name, String source, ProgramBuildContext context, ImmutableSet<Integer> flipped) {
+        ProgramBuilder builder = ProgramBuilder.beginCompute(name, source, IrisSamplers.COMPOSITE_RESERVED_TEXTURE_UNITS);
+        inputs(builder, context, flipped);
+        ComputeProgram program = builder.buildCompute();
+        context.customUniforms().mapholderToPass(builder, program);
+        return program;
+    }
+
+    private static void inputs(ProgramBuilder builder, ProgramBuildContext context, ImmutableSet<Integer> flipped) {
         RenderTargets targets = context.renderTargets();
         WorldRenderingPipeline pipeline = context.pipeline();
-        ProgramBuilder builder = ProgramBuilder.begin(name, vertex, null, fragment, IrisSamplers.COMPOSITE_RESERVED_TEXTURE_UNITS);
         CommonUniforms.addDynamicUniforms(builder, FogMode.OFF);
         context.customUniforms().assignTo(builder);
         ProgramSamplers.CustomTextureSamplerInterceptor samplers = ProgramSamplers
@@ -177,9 +225,6 @@ final class LightPasses implements Passes {
                 pipeline != null && pipeline.hasFeature(FeatureFlags.SEPARATE_HARDWARE_SAMPLERS));
             IrisImages.addShadowColorImages(builder, context.shadowTargetsSupplier().get(), null);
         }
-        Program program = builder.build();
-        context.customUniforms().mapholderToPass(builder, program);
-        return program;
     }
 
     // corners in 0..1 on attribute 0, as the vertex shader of the passes expects
@@ -221,7 +266,7 @@ final class LightPasses implements Passes {
                 buffers.put(GL30.GL_COLOR_ATTACHMENT0 + i);
             }
             buffers.flip();
-            GL20.glDrawBuffers(buffers);
+            Clears.drawBuffers(screenBuffer, buffers);
             status = GL30.glCheckFramebufferStatus(GL30.GL_FRAMEBUFFER);
             if (status == GL30.GL_FRAMEBUFFER_COMPLETE) clear(2);
         }
@@ -238,7 +283,7 @@ final class LightPasses implements Passes {
                 buffers.put(GL30.GL_COLOR_ATTACHMENT0 + i);
             }
             buffers.flip();
-            GL20.glDrawBuffers(buffers);
+            Clears.drawBuffers(framebuffers[s], buffers);
             int complete = GL30.glCheckFramebufferStatus(GL30.GL_FRAMEBUFFER);
             if (complete != GL30.GL_FRAMEBUFFER_COMPLETE) status = complete;
             else clear(count);
@@ -253,7 +298,7 @@ final class LightPasses implements Passes {
                 lampOutputs.put(GL30.GL_COLOR_ATTACHMENT0 + i);
             }
             lampOutputs.flip();
-            GL20.glDrawBuffers(lampOutputs);
+            Clears.drawBuffers(lampBuffers[s], lampOutputs);
             complete = GL30.glCheckFramebufferStatus(GL30.GL_FRAMEBUFFER);
             if (complete != GL30.GL_FRAMEBUFFER_COMPLETE) status = complete;
             else clearLamps();
@@ -270,13 +315,13 @@ final class LightPasses implements Passes {
     // every target of the bound framebuffer to zero: what the pass does not write must not be read as light
     private void clear(int count) {
         GL11.glColorMask(true, true, true, true);
-        for (int i = 0; i < count; i++) GL30.glClearBuffer(GL11.GL_COLOR, i, zero);
+        for (int i = 0; i < count; i++) Clears.color(i, zero);
     }
 
     // the two lamp targets of the bound lamp framebuffer
     private void clearLamps() {
         GL11.glColorMask(true, true, true, true);
-        for (int i = 2; i < 4; i++) GL30.glClearBuffer(GL11.GL_COLOR, i, zero);
+        for (int i = 2; i < 4; i++) Clears.color(i, zero);
     }
 
     // the mask of the trace, 0 when the lighting pass traces the lamps itself
@@ -291,7 +336,10 @@ final class LightPasses implements Passes {
         GL11.glTexParameteri(GL11.GL_TEXTURE_2D, GL11.GL_TEXTURE_MAG_FILTER, GL11.GL_NEAREST);
         GL11.glTexParameteri(GL11.GL_TEXTURE_2D, GL11.GL_TEXTURE_WRAP_S, GL12.GL_CLAMP_TO_EDGE);
         GL11.glTexParameteri(GL11.GL_TEXTURE_2D, GL11.GL_TEXTURE_WRAP_T, GL12.GL_CLAMP_TO_EDGE);
-        GL11.glTexImage2D(GL11.GL_TEXTURE_2D, 0, format, w, h, 0, GL11.GL_RGBA, GL11.GL_FLOAT, (ByteBuffer) null);
+        // SDL GPU (Vulkan) does not zero a new texture and a clear can be lost: the histories would start as garbage,
+        // and the lighting pass counts its lamps from them
+        ByteBuffer zeros = BackendManager.RENDER_BACKEND.isSDLGPU() ? BufferUtils.createByteBuffer(w * h * 16) : null;
+        GL11.glTexImage2D(GL11.GL_TEXTURE_2D, 0, format, w, h, 0, GL11.GL_RGBA, GL11.GL_FLOAT, zeros);
         return id;
     }
 
@@ -381,15 +429,22 @@ final class LightPasses implements Passes {
             // The screen pixel each pixel of the pass stands for stays the same one of its square: taking the
             // four in turn would shift the history by half a pixel every frame and blur it a little more each time.
             previousOffset.set(offset);
+            if (lightingWrites != null && !obs07.photonics.shader.Tuning.skip("lightingcompute")) lightingWrites.dispatch((width + scale - 1) / scale, (height + scale - 1) / scale, customUniforms);
             GL30.glBindFramebuffer(GL30.GL_FRAMEBUFFER, framebuffers[write]);
             GL11.glViewport(0, 0, (width + scale - 1) / scale, (height + scale - 1) / scale);
             if (lamps) clear(textures[write].length);
             GL11.glColorMask(true, true, true, true);
             timer.begin();
             Engine.INSTANCE.frames.mark("ph lighting");
-            lighting.use();
-            customUniforms.push(lighting);
-            GL11.glDrawArrays(GL11.GL_TRIANGLE_STRIP, 0, 4);
+            if (!obs07.photonics.shader.Tuning.skip("lightingdraw")) {
+                // with lamp.split this part is the indirect rays alone: they only write images
+                Program first = indirectRays != null ? indirectRays : lighting;
+                if (indirectRays != null) GL11.glColorMask(false, false, false, false);
+                first.use();
+                customUniforms.push(first);
+                GL11.glDrawArrays(GL11.GL_TRIANGLE_STRIP, 0, 4);
+                GL11.glColorMask(true, true, true, true);
+            }
             timer.mark();
             if (rt) {
                 Engine engine = Engine.INSTANCE;
@@ -404,6 +459,15 @@ final class LightPasses implements Passes {
                 lampPass.use();
                 customUniforms.push(lampPass);
                 GL11.glDrawArrays(GL11.GL_TRIANGLE_STRIP, 0, 4);
+                timer.mark();
+            } else if (indirectRays != null) {
+                timer.mark();
+                Engine.INSTANCE.frames.mark("ph lamps");
+                if (!obs07.photonics.shader.Tuning.skip("lightingdraw")) {
+                    lighting.use();
+                    customUniforms.push(lighting);
+                    GL11.glDrawArrays(GL11.GL_TRIANGLE_STRIP, 0, 4);
+                }
                 timer.mark();
             } else {
                 timer.mark();
@@ -421,9 +485,13 @@ final class LightPasses implements Passes {
                 customUniforms.push(indirect);
                 GL11.glDrawArrays(GL11.GL_TRIANGLE_STRIP, 0, 4);
                 if (renderTargets.getRenderTargetCount() > 15) renderTargets.get(15).markBothDirty();
+            } else if (indirectWrites != null && !obs07.photonics.shader.Tuning.skip("indirect")) {
+                Engine.INSTANCE.frames.mark("ph indirect");
+                indirectWrites.dispatch(width, height, customUniforms);
+                if (renderTargets.getRenderTargetCount() > 15) renderTargets.get(15).markBothDirty();
             }
             timer.mark();
-            if (spread != null) {
+            if (spread != null && !obs07.photonics.shader.Tuning.skip("spread")) {
                 Engine.INSTANCE.frames.mark("ph spread");
                 GL11.glColorMask(true, true, true, true);
                 spread.use();
@@ -472,7 +540,11 @@ final class LightPasses implements Passes {
         if (indirect != null) indirect.destroy();
         if (spread != null) spread.destroy();
         if (lampPass != null) lampPass.destroy();
-        lighting = indirect = spread = lampPass = null;
+        if (indirectRays != null) indirectRays.destroy();
+        lighting = indirect = spread = lampPass = indirectRays = null;
+        if (lightingWrites != null) lightingWrites.destroy();
+        if (indirectWrites != null) indirectWrites.destroy();
+        lightingWrites = indirectWrites = null;
         if (vao != 0) GL30.glDeleteVertexArrays(vao);
         if (quad != 0) GL15.glDeleteBuffers(quad);
         vao = quad = 0;

@@ -318,6 +318,10 @@ public final class Directives {
             add(defines, "PH_RESTIR_COMBINED_GI", "");
         }
         add(defines, "PH_MAX_SAMPLES", Integer.toString(maxSamples));
+        boolean hw = HwTrace.on();
+        // debug.skip=hwrequest: the TLAS is asked for, the rays stay on the voxel traversal (cost of the TLAS alone)
+        HwTrace.request(hw || Tuning.skip("hwrequest"));
+        if (hw) add(defines, HwTrace.DEFINE, "");
         return defines;
     }
 

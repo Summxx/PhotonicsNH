@@ -120,8 +120,41 @@ final class Perf {
     private String slowestKind = "none";
     private Object slowestWhat;
 
+    // steps by kind since the structure started: the first five are the captures, by the way the block is
+    // drawn, and add up to captureNanos; "voxels", "atlas read" and "tesr read" are spent inside other steps
+    static final String[] KINDS = { "simple", "probe", "tile capture", "context capture", "tile entity renderer", "model drawn alone",
+        "block info", "section copy", "restore", "voxels", "atlas read", "tesr read" };
+    private final long[] kindNanos = new long[KINDS.length], kindCount = new long[KINDS.length];
+
+    // a step that is part of another one, or too short to be worth naming
+    void count(String kind, long nanos) {
+        for (int i = 0; i < KINDS.length; i++) {
+            if (!KINDS[i].equals(kind)) continue;
+            kindNanos[i] += nanos;
+            kindCount[i]++;
+            return;
+        }
+    }
+
+    // more time for a step already counted
+    void more(String kind, long nanos) {
+        for (int i = 0; i < KINDS.length; i++) if (KINDS[i].equals(kind)) kindNanos[i] += nanos;
+    }
+
+    // "kind count (seconds)" for every kind that was seen
+    String kinds() {
+        StringBuilder out = new StringBuilder();
+        for (int i = 0; i < KINDS.length; i++) {
+            if (kindCount[i] == 0) continue;
+            if (out.length() > 0) out.append(", ");
+            out.append(KINDS[i]).append(' ').append(kindCount[i]).append(String.format(java.util.Locale.ROOT, " (%.2f s)", kindNanos[i] / 1e9));
+        }
+        return out.length() == 0 ? "none" : out.toString();
+    }
+
     // a single step that cannot be interrupted; the longest one is kept for the log
     void step(String kind, Object what, long nanos) {
+        count(kind, nanos);
         if (nanos > slowestNanos) {
             slowestNanos = nanos;
             slowestKind = kind;
@@ -149,6 +182,8 @@ final class Perf {
         slowestKind = "none";
         slowestWhat = null;
         captures = captureNanos = 0;
+        java.util.Arrays.fill(kindNanos, 0);
+        java.util.Arrays.fill(kindCount, 0);
     }
 
     double captureMicros() {

@@ -5,6 +5,7 @@ import java.nio.ByteOrder;
 import java.util.HashMap;
 
 import org.lwjgl.opengl.GL11;
+import org.lwjgl.opengl.GL30;
 import org.lwjgl.opengl.GL45;
 
 import net.coderbot.iris.texture.pbr.PBRTextureManager;
@@ -12,7 +13,9 @@ import net.minecraft.client.Minecraft;
 import net.minecraft.client.renderer.texture.ITextureObject;
 import net.minecraft.client.renderer.texture.TextureMap;
 import obs07.photonics.core.Boot;
+import obs07.photonics.core.GlSupport;
 import obs07.photonics.rt.Voxelizer;
+import obs07.photonics.shader.Tuning;
 
 // Reads texels of the block atlas back from the GPU, a tile at a time.
 final class AtlasReader implements Voxelizer.Texture {
@@ -26,13 +29,17 @@ final class AtlasReader implements Voxelizer.Texture {
     private final HashMap<Long, Boolean> emitting = new HashMap<>();
     private final ByteBuffer pixels = ByteBuffer.allocateDirect(TILE * TILE * 4).order(ByteOrder.BIG_ENDIAN);
     private int atlas, width, height;
+    // without glGetTextureSubImage (SDL GPU, OpenGL 4.3 and 4.4) the atlas is read through a framebuffer
+    private int framebuffer;
     private boolean broken;
     // reads the specular atlas of the block atlas instead of the atlas itself
     private final boolean specular;
+    private final Perf perf;
     int reads;
 
-    AtlasReader(boolean specular) {
+    AtlasReader(boolean specular, Perf perf) {
         this.specular = specular;
+        this.perf = perf;
     }
 
     void reset() {
@@ -62,6 +69,7 @@ final class AtlasReader implements Voxelizer.Texture {
         height = GL11.glGetTexLevelParameteri(GL11.GL_TEXTURE_2D, 0, GL11.GL_TEXTURE_HEIGHT);
         GL11.glBindTexture(GL11.GL_TEXTURE_2D, previous);
         if (width <= 0 || height <= 0) return fail("the block atlas has no size");
+        animated = AnimatedSprites.of(texture, specular);
         return true;
     }
 
@@ -72,6 +80,9 @@ final class AtlasReader implements Voxelizer.Texture {
         else Boot.LOG.warn("Block textures cannot be read back ({}), voxel models are white", why);
         return false;
     }
+
+    // animated sprites are read from their frames, not from the atlas
+    private AnimatedSprites animated;
 
     boolean usable() {
         return find();
@@ -126,11 +137,15 @@ final class AtlasReader implements Voxelizer.Texture {
 
     private int[] read(int x, int y) {
         int w = Math.min(TILE, width - x), h = Math.min(TILE, height - y);
+        long start = System.nanoTime();
         try {
             pixels.clear();
             pixels.limit(w * h * 4);
-            GL45.glGetTextureSubImage(atlas, 0, x, y, 0, w, h, 1, GL11.GL_RGBA, GL11.GL_UNSIGNED_BYTE, pixels);
+            // debug.skip=subimage: the framebuffer read under any OpenGL
+            if (!GlSupport.textureSubImage() || Tuning.skip("subimage")) readPixels(x, y, w, h);
+            else GL45.glGetTextureSubImage(atlas, 0, x, y, 0, w, h, 1, GL11.GL_RGBA, GL11.GL_UNSIGNED_BYTE, pixels);
             reads++;
+            perf.count("atlas read", System.nanoTime() - start);
         } catch (Throwable t) {
             fail(t.toString());
             return null;
@@ -143,7 +158,18 @@ final class AtlasReader implements Voxelizer.Texture {
                 tile[i + TILE * j] = (rgba >>> 24) | ((rgba >>> 8) & 0xff00) | ((rgba << 8) & 0xff0000) | (rgba << 24);
             }
         }
+        if (animated != null) animated.overlay(tile, TILE, x, y, w, h);
         return tile;
+    }
+
+    private void readPixels(int x, int y, int w, int h) {
+        int previous = GL11.glGetInteger(GL30.GL_READ_FRAMEBUFFER_BINDING);
+        if (framebuffer == 0) framebuffer = GL30.glGenFramebuffers();
+        GL30.glBindFramebuffer(GL30.GL_READ_FRAMEBUFFER, framebuffer);
+        GL30.glFramebufferTexture2D(GL30.GL_READ_FRAMEBUFFER, GL30.GL_COLOR_ATTACHMENT0, GL11.GL_TEXTURE_2D, atlas, 0);
+        GL11.glReadBuffer(GL30.GL_COLOR_ATTACHMENT0);
+        GL11.glReadPixels(x, y, w, h, GL11.GL_RGBA, GL11.GL_UNSIGNED_BYTE, pixels);
+        GL30.glBindFramebuffer(GL30.GL_READ_FRAMEBUFFER, previous);
     }
 
     // average colour of the opaque texels of an icon rectangle given in UV, -1 when nothing is readable;

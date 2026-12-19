@@ -29,7 +29,10 @@ public final class Includes {
     public static String resolve(OfficialJar jar, String relative, boolean packHasFile) {
         if (packHasFile && !alwaysFromMod(relative)) return null;
         String source = jar.shader(relative);
-        return source == null ? null : forward(source);
+        if (source == null) return null;
+        if (Tuning.glassFloor && GlassTint.FILE.equals(relative)) source = GlassTint.patch(source);
+        source = forward(source);
+        return HwTrace.on() ? HwTrace.wrap(relative, source) : source;
     }
 
     public interface Reader {

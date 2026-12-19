@@ -33,6 +33,51 @@ class VoxelizerTest {
     }
 
     @Test
+    void quadsOnTheFacesOfTheBlockAreFound() {
+        float[][][] faces = {
+            { { 0, 0, 0 }, { 0, 0, 1 }, { 0, 1, 1 }, { 0, 1, 0 } },
+            { { 1, 0, 1 }, { 1, 0, 0 }, { 1, 1, 0 }, { 1, 1, 1 } },
+            { { 0, 0, 0 }, { 1, 0, 0 }, { 1, 0, 1 }, { 0, 0, 1 } },
+            { { 0, 1, 1 }, { 1, 1, 1 }, { 1, 1, 0 }, { 0, 1, 0 } },
+            { { 1, 0, 0 }, { 0, 0, 0 }, { 0, 1, 0 }, { 1, 1, 0 } },
+            { { 0, 0, 1 }, { 1, 0, 1 }, { 1, 1, 1 }, { 0, 1, 1 } } };
+        for (int f = 0; f < 6; f++) {
+            float[] x = new float[8], y = new float[8], z = new float[8];
+            for (int i = 0; i < 4; i++) {
+                x[4 + i] = faces[f][i][0];
+                y[4 + i] = faces[f][i][1];
+                z[4 + i] = faces[f][i][2];
+            }
+            assertEquals(f, Voxelizer.boundaryFace(x, y, z, 4));
+            // the same quad moved inside the block, or flattened to a line
+            for (int i = 4; i < 8; i++) x[i] = 0.25f + 0.5f * x[i];
+            for (int i = 4; i < 8; i++) y[i] = 0.25f + 0.5f * y[i];
+            for (int i = 4; i < 8; i++) z[i] = 0.25f + 0.5f * z[i];
+            assertEquals(-1, Voxelizer.boundaryFace(x, y, z, 4));
+        }
+        assertEquals(-1, Voxelizer.boundaryFace(new float[4], new float[] { 0, 0, 1, 1 }, new float[4], 0));
+    }
+
+    @Test
+    void anEdgeVoxelKeepsTheFaceDrawnFirst() {
+        // -X red drawn last, then first: the voxel at the edge with +Y is the colour of whichever came first
+        int red = 0xff0000ff, green = 0xff00ff00;
+        int[] colors = { red, green, green, green, green, green };
+        Voxelizer v = new Voxelizer();
+        v.begin();
+        box(v, 0, 0, 0, 1, 1, 1, colors, NO_SHADE, (s, t) -> WHITE);
+        int edge = 0 | (15 << 4) | (8 << 8), inside = 0 | (8 << 4) | (8 << 8);
+        assertEquals(0xff, v.finish()[edge] & 0xff, "drawn first, -X keeps its edge");
+        v.begin();
+        // +Y first, -X after
+        box(v, 0, 0, 0, 1, 1, 1, new int[] { 0, 0, 0, green, 0, 0 }, NO_SHADE, (s, t) -> WHITE);
+        box(v, 0, 0, 0, 1, 1, 1, new int[] { red, 0, 0, 0, 0, 0 }, NO_SHADE, (s, t) -> WHITE);
+        int[] model = v.finish();
+        assertEquals(0xff, (model[edge] >> 8) & 0xff, "drawn after +Y, -X loses its edge");
+        assertEquals(0xff, model[inside] & 0xff, "and keeps the rest of its face");
+    }
+
+    @Test
     void fullCubeIsAClosedShell() {
         Voxelizer v = new Voxelizer();
         v.begin();

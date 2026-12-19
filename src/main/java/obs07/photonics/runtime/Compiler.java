@@ -38,8 +38,13 @@ final class Compiler implements Runnable {
     }
 
     private static final int SECTION = 0, REMOVE = 1, MODEL = 2;
-    // a batch is uploaded whole in one frame
-    private static final int SECTIONS_PER_BATCH = 24;
+    // a batch is uploaded whole in one frame; the render thread asks for larger ones while the structure fills
+    static final int SECTIONS_PER_BATCH = 24;
+    private volatile int batchSections = SECTIONS_PER_BATCH;
+
+    void batchSections(int sections) {
+        batchSections = sections;
+    }
 
     private static final class Job {
 
@@ -239,8 +244,8 @@ final class Compiler implements Runnable {
                 oy = originY;
                 oz = originZ;
                 originChanged = false;
-                int sections = 0;
-                while (!jobs.isEmpty() && sections < SECTIONS_PER_BATCH) {
+                int sections = 0, most = batchSections;
+                while (!jobs.isEmpty() && sections < most) {
                     Job job = jobs.poll();
                     if (job.type == SECTION) {
                         sections++;

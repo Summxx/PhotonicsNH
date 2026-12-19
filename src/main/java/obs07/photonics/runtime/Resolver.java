@@ -12,8 +12,9 @@ import obs07.photonics.rt.Glow;
 import obs07.photonics.rt.GlowArea;
 import obs07.photonics.rt.Layout;
 import obs07.photonics.rt.LookCache;
+import obs07.photonics.rt.LookFacts;
 import obs07.photonics.rt.LookIndex;
-import obs07.photonics.rt.SkyLight;
+import obs07.photonics.rt.LookLight;
 import obs07.photonics.rt.Variants;
 import obs07.photonics.rt.ViewVoxels;
 import obs07.photonics.rt.Voxelizer;
@@ -27,11 +28,16 @@ final class Resolver {
 
     // result of resolve() for a block that draws nothing solid: it is left out of the structure
     static final int EMPTY = -1;
+    // result of resolve() while what a tile entity renderer drew is not read back: to be asked again in a later
+    // frame, nothing else of the resolver is set
+    static final int WAIT = Integer.MIN_VALUE;
     // room kept below the palette capacity: for looks made between two reports of the structure, and
     // for blocks that trade one look for another
     private static final int SOFT_MARGIN = 496, HARD_MARGIN = 64;
     private static final String[] STEP = { "simple", "probe", "tile capture", "context capture", "tile entity renderer" };
     private static final boolean BORROW_LIGHT_IDS = Boolean.getBoolean("photonics.borrowLightIds");
+    // keepLookInfo=false (or debug.skip lookinfo): recapture every look; check: also compare with what was kept
+    private static final String KEEP = System.getProperty("photonics.keepLookInfo", "true");
     // GregTech keeps every machine, cable and pipe under a few metadata values of one block
     private static final int LOOKS_PER_BLOCK = 1024;
     // a look that fills less of the outer layer of its block than this is thin
@@ -62,7 +68,7 @@ final class Resolver {
     int litLevel;
     long restored;
     private final LookCache cache;
-    final TesrCapture tesr = new TesrCapture();
+    final TesrCapture tesr;
     private final FakeAccess lightProbe = new FakeAccess();
     private final SectionTracker tracker;
     private Compiler compiler;
@@ -84,6 +90,7 @@ final class Resolver {
         this.models = models;
         this.tracker = tracker;
         this.perf = perf;
+        this.tesr = new TesrCapture(perf);
     }
 
     void start(Compiler compiler, LightDefs lightDefs, int[] lightLevelIds, int paletteSlots) {
@@ -93,8 +100,18 @@ final class Resolver {
         this.lightLevelIds = lightLevelIds;
         outside.clear();
         lastOutside = null;
+        // the lights of the looks depend on the pack and the settings: worked out again from what was measured
         lookInfo.clear();
+        boolean keep = !"false".equals(KEEP) && !Tuning.skip("lookinfo");
+        checkFacts = keep && ("check".equals(KEEP) || Tuning.skip("lookinfocheck"));
+        textures = keep ? CacheStore.stitch : 0;
+        if (factsCompared > 0) {
+            Boot.LOG.info("Looks captured again since the last start: {} compared with what was kept of them, {} differed", factsCompared,
+                factsDiffered);
+        }
+        factsCompared = factsDiffered = 0;
         emissiveLights = materialLights = 0;
+        tesr.forget();
         variants.clear();
         variants.lend(Tuning.paletteLend);
         index.clear();
@@ -123,17 +140,7 @@ final class Resolver {
     private StateRegistry.State info(StateRegistry.State state) {
         Block block = state.block;
         state.packId = Engine.packBlockId(block, state.meta);
-        try {
-            lightProbe.block = block;
-            lightProbe.meta = state.meta;
-            state.lightLevel = block.getLightValue(lightProbe, Canonical.X, Canonical.Y, Canonical.Z);
-        } catch (Throwable t) {
-            try {
-                state.lightLevel = block.getLightValue();
-            } catch (Throwable ignored) {
-                state.lightLevel = 0;
-            }
-        }
+        state.lightLevel = levelAlone(block, state.meta);
         // a tile entity can change what the block emits (machines, lamps)
         state.lightPerInstance = state.mode != StateRegistry.SIMPLE && state.mode != StateRegistry.PROBE
             && state.mode != StateRegistry.CONTEXT
@@ -249,20 +256,17 @@ final class Resolver {
         return light;
     }
 
-    // what is known of a look once it was captured: kept for the looks that come back from the cache
-    private static final class LookInfo {
-
-        int glow = -1;
-        float scale = 1f;
-        LightDefs.Light light;
-        float share;
-        int shareColor = 0xffffff;
-    }
-
-    private final java.util.HashMap<Long, LookInfo> lookInfo = new java.util.HashMap<>();
+    // the light of the looks made since the last start, for the looks that come back from the cache
+    private final java.util.HashMap<Long, LookLight> lookInfo = new java.util.HashMap<>();
+    // names the textures captures read now (CacheStore.stitch), 0 when what they measure is not kept
+    private long textures;
+    private boolean checkFacts;
+    private long factsCompared, factsDiffered;
+    private final String[] materialNames = new String[LookFacts.MAX_MATERIALS];
+    private final int[] materialMetas = new int[LookFacts.MAX_MATERIALS];
+    private int materialCount;
     private World atWorld;
     private int atX, atY, atZ;
-    private LightDefs.Light strongest;
     long emissiveLights, materialLights;
 
     private static long infoKey(StateRegistry.State state, long look) {
@@ -271,10 +275,7 @@ final class Resolver {
 
     // the light of a full lamp scaled to what an emissive surface shows, null when too little of it is
     private LightDefs.Light emissiveLight(Glow glow) {
-        if (!Tuning.emissiveLights || glow.emissiveShare() < Tuning.emissiveShare) return null;
-        int color = glow.emissiveColor();
-        if (color < 0) return null;
-        return LightDefs.scaled(LightDefs.fromLevel(15, color), glow.emission() * sizeFactor(glow.emissiveArea()));
+        return LookLight.emissiveLight(glow.emissiveShare(), glow.emissiveColor(), glow.emission(), glow.emissiveArea());
     }
 
     // The light of a look at a cell that is not lit for the game. With emissive.by.area, none for a block whose
@@ -285,55 +286,95 @@ final class Resolver {
 
     // with emissive.by.area: whether the light of emissive textures follows the glowing share of a face
     private static boolean byArea() {
-        return Tuning.emissiveLights && Tuning.emissiveArea;
+        return LookLight.byArea();
     }
 
     // the light of glowing faces (GlowArea.level) for a block of this level at its place, null when they give none
     private static LightDefs.Light areaLight(float share, int color, int level) {
-        float at = GlowArea.level(share, Tuning.emissiveAreaLevel, level);
-        return at > 0f ? LightDefs.fromLevel(at, color) : null;
+        return LookLight.areaLight(share, color, level);
     }
 
-    // How much of a full block's light a smaller surface gives (area in block faces, 6 for a cube). The
-    // square root keeps thin shapes such as neon tubes visible.
-    private static float sizeFactor(float area) {
-        return (float) Math.sqrt(Math.max(0.01f, Math.min(1f, area / 6f)));
-    }
-
-    // from the capture that was just made of the block at the place of the last resolve()
-    private LookInfo analyse(StateRegistry.State state) {
-        LookInfo found = new LookInfo();
+    // what the capture that was just made says of the look of the block at the place of the last resolve()
+    private LookFacts measure(StateRegistry.State state, long look) {
         Glow glow = models.glow();
-        found.glow = glow.color();
-        found.scale = sizeFactor(glow.area());
-        // a microblock or a shape made of a block the pack has a light for
-        strongest = null;
+        materialCount = 0;
+        // a microblock or a shape: the blocks it is made of
         if (state.tile && atWorld != null) {
             Materials.each(atWorld.getTileEntity(atX, atY, atZ), (block, meta) -> {
-                int id = Engine.packBlockId(block, meta);
-                LightDefs.Light light = id >= 0 ? lightDefs.forPackId(id) : null;
-                if (light != null && (strongest == null || light.luminance() > strongest.luminance())) strongest = light;
+                String name = ModelBuilder.name(block);
+                for (int i = 0; i < materialCount; i++) if (materialMetas[i] == meta && materialNames[i].equals(name)) return;
+                if (materialCount == materialNames.length) return;
+                materialNames[materialCount] = name;
+                materialMetas[materialCount++] = meta;
             });
         }
-        if (strongest != null) {
-            found.light = LightDefs.scaled(strongest, found.scale);
-            materialLights++;
-        } else if (byArea()) {
-            // the pack's lights stay as the pack defines them
-            if (!state.packLight) {
-                GlowArea faces = models.faces();
-                found.share = faces.share();
-                int color = faces.color();
-                found.shareColor = color < 0 ? 0xffffff : color;
-                // a block that is not lit for the game; instanceLight() gives the light of a lit one
-                found.light = areaLight(found.share, found.shareColor, 0);
-                if (found.share > 0f) emissiveLights++;
-            }
-        } else {
-            found.light = emissiveLight(glow);
-            if (found.light != null) emissiveLights++;
+        LookFacts facts = LookFacts.of(glow, models.faces(), models.measured(),
+            materialCount == 0 ? null : java.util.Arrays.copyOf(materialNames, materialCount),
+            materialCount == 0 ? null : java.util.Arrays.copyOf(materialMetas, materialCount));
+        if (textures != 0) {
+            if (checkFacts) compare(state, look, facts);
+            cache.putFacts(state.stable, look, facts, textures);
         }
+        return facts;
+    }
+
+    private void compare(StateRegistry.State state, long look, LookFacts now) {
+        LookFacts kept = cache.facts(state.stable, look, textures);
+        if (kept == null || kept.measured != now.measured) return;
+        factsCompared++;
+        if (kept.near(now)) return;
+        if (++factsDiffered <= 30) {
+            Boot.LOG.info("Look of {}:{} captured again: kept {}; now {}", ModelBuilder.name(state.block), state.meta, kept, now);
+        }
+    }
+
+    private static boolean probing(StateRegistry.State state) {
+        return state.mode == StateRegistry.PROBE || (state.mode == StateRegistry.TILE && Classifier.tileNeedsProbe(state.probes));
+    }
+
+    // what an earlier capture measured of a look, null when it is not kept or lacks something a capture reads now
+    private LookFacts kept(StateRegistry.State state, long look) {
+        if (textures == 0 || checkFacts) return null;
+        LookFacts facts = cache.facts(state.stable, look, textures);
+        return facts != null && facts.covers(models.measures()) ? facts : null;
+    }
+
+    // the light of a look from what its capture measured; measures: what of it counts (LookFacts.EMISSION, AREA)
+    private LookLight light(StateRegistry.State state, LookFacts facts, int measures) {
+        // a microblock or a shape made of a block the pack has a light for
+        LightDefs.Light strongest = null;
+        int count = facts.materials.length;
+        int[] ids = new int[count], levels = new int[count];
+        for (int i = 0; i < count; i++) {
+            ids[i] = -1;
+            Block block = Block.getBlockFromName(facts.materials[i]);
+            if (block == null) continue;
+            int id = Engine.packBlockId(block, facts.materialMetas[i]);
+            LightDefs.Light light = id >= 0 ? lightDefs.forPackId(id) : null;
+            if (light != null && (strongest == null || light.luminance() > strongest.luminance())) strongest = light;
+            ids[i] = id;
+            levels[i] = light != null ? 16 : levelAlone(block, facts.materialMetas[i]);
+        }
+        LookLight found = LookLight.of(facts, measures, strongest, state.packLight);
+        found.materialId = count == 0 ? -1 : LookLight.lampMaterialId(ids, levels);
+        if (found.material) materialLights++;
+        else if (found.emissive) emissiveLights++;
         return found;
+    }
+
+    // light level of a block drawn alone, 0 when it gives none
+    private int levelAlone(Block block, int meta) {
+        lightProbe.block = block;
+        lightProbe.meta = meta;
+        try {
+            return block.getLightValue(lightProbe, Canonical.X, Canonical.Y, Canonical.Z);
+        } catch (Throwable t) {
+            try {
+                return block.getLightValue();
+            } catch (Throwable ignored) {
+                return 0;
+            }
+        }
     }
 
     void buildBase(int base) {
@@ -391,6 +432,7 @@ final class Resolver {
     int resolve(World world, int base, int x, int y, int z) {
         StateRegistry.State state = states.get(base);
         long start = System.nanoTime();
+        waits = false;
         createdLook = false;
         degraded = false;
         approximated = false;
@@ -406,6 +448,8 @@ final class Resolver {
             litLevel = level;
             // a machine that is lit and one that is not are two looks even when they draw the same
             lookId = BORROW_LIGHT_IDS && state.lightPerInstance ? recordId(state, level) : state.recordId;
+            // a capture of its renderer is on its way: the block itself is not drawn a second time
+            if (state.mode == StateRegistry.TILE && tesr.asked(x, y, z)) return box(world, state, base, x, y, z);
             switch (state.mode) {
                 case StateRegistry.PROBE:
                     return probe(world, state, base, x, y, z);
@@ -431,10 +475,23 @@ final class Resolver {
             // refused before anything was drawn: the look has no name
             if (degraded && lookKey == LookCache.BASE) lookKey = LookCache.NONE;
             long spent = System.nanoTime() - start;
-            perf.captures++;
             perf.captureNanos += spent;
-            perf.step(STEP[state.mode], state.block.getClass().getName() + ":" + state.meta, spent);
+            if (waits) {
+                // counted once, when the read is back
+                perf.more(STEP[state.mode], spent);
+            } else {
+                perf.captures++;
+                perf.step(STEP[state.mode], state.block.getClass().getName() + ":" + state.meta, spent);
+            }
         }
+    }
+
+    // set by resolve(): the block waits for a capture to be read back
+    private boolean waits;
+
+    // whether resolve() would only say WAIT for this block now: asked before it, it saves drawing the block again
+    boolean waiting(int x, int y, int z) {
+        return tesr.waiting(x, y, z);
     }
 
     // the state for a look the cache knows, without capturing anything; 0 when its model is not kept
@@ -453,8 +510,9 @@ final class Resolver {
         // no room for another look: the block keeps the model of its kind, and nothing needs capturing for that
         if (!mayCreate(base)) return refused(base, look, null);
         if (!cache.hasLook(state.stable, look)) return 0;
-        // what a look says about light is only known once it was captured: the first block that has it is
-        if (state.mode != StateRegistry.BOX && !lookInfo.containsKey(infoKey(state, look))) return 0;
+        // the light of a look needs a capture, unless kept facts are there; kinds still being probed capture as before
+        if (state.mode != StateRegistry.BOX && !lookInfo.containsKey(infoKey(state, look))
+            && (probing(state) || kept(state, look) == null)) return 0;
         int[] model = cache.look(state.stable, look);
         if (model == null) return 0;
         restored++;
@@ -505,26 +563,22 @@ final class Resolver {
         if (variants.full() && !(previous > 0 && previous != base)) {
             variants.mayCreate(base, false, false);
             degraded = true;
+            tesr.cancel(x, y, z);
             return degradedState(base);
         }
         // what a tile entity renderer draws, rendered off screen; a box when that is not possible
-        int[] drawn = tesr.capture(world.getTileEntity(x, y, z), 0, 0, 0);
+        int[] drawn = tesr.block(world, state.block, x, y, z);
+        if (drawn == TesrCapture.WAIT) {
+            waits = true;
+            lookKey = LookCache.NONE;
+            return WAIT;
+        }
         if (drawn == TesrCapture.EMPTY) {
-            // the model may be drawn by the same block next to it and reach in here (double chests)
-            for (int face = 0; face < 6 && drawn == TesrCapture.EMPTY; face++) {
-                int dx = SkyLight.DX[face], dy = SkyLight.DY[face], dz = SkyLight.DZ[face];
-                if (world.getBlock(x + dx, y + dy, z + dz) != state.block) continue;
-                int[] part = tesr.capture(world.getTileEntity(x + dx, y + dy, z + dz), dx, dy, dz);
-                if (part == null) break;
-                drawn = part;
+            if (tesr.proven()) {
+                lookKey = LookCache.EMPTY;
+                return EMPTY;
             }
-            if (drawn == TesrCapture.EMPTY) {
-                if (tesr.proven()) {
-                    lookKey = LookCache.EMPTY;
-                    return EMPTY;
-                }
-                drawn = null;
-            }
+            drawn = null;
         }
         if (drawn != null) {
             lookKey = LookCache.key(ViewVoxels.hash(drawn));
@@ -649,8 +703,12 @@ final class Resolver {
         cache.putLook(info.stable, look, model);
         int id = states.newVariant(base);
         Long key = infoKey(info, look);
-        LookInfo found = lookInfo.get(key);
-        if (found == null) lookInfo.put(key, found = captured ? analyse(info) : new LookInfo());
+        LookLight found = lookInfo.get(key);
+        if (found == null) {
+            LookFacts facts = captured ? measure(info, look) : kept(info, look);
+            found = facts == null ? new LookLight() : light(info, facts, captured ? facts.measured : models.measures());
+            lookInfo.put(key, found);
+        }
         StateRegistry.State variant = states.get(id);
         variant.glow = found.glow;
         variant.lightScale = found.scale;
@@ -659,11 +717,13 @@ final class Resolver {
         variant.glowShareColor = found.shareColor;
         createdLook = true;
         variants.add(base, fingerprint, id);
+        // a microblock or shape made of lamps is shaded by the pack as those lamps
+        int recordId = found.materialId >= 0 ? found.materialId : lookId;
         // a look with no light of its own may stand for refused ones
         if (Tuning.paletteApprox && found.light == null && info.light == null) {
-            index.add(id, base, LookIndex.shape(model), LookIndex.colour(model), lookId);
+            index.add(id, base, LookIndex.shape(model), LookIndex.colour(model), recordId);
         }
-        compiler.variant(id, base, lookId, found.light != null ? found.light.emission(lampsGlow) : info.emission, model);
+        compiler.variant(id, base, recordId, found.light != null ? found.light.emission(lampsGlow) : info.emission, model);
         return id;
     }
 

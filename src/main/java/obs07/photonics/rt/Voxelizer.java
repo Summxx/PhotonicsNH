@@ -37,6 +37,21 @@ public final class Voxelizer {
         return nz > 0 ? 5 : 4;
     }
 
+    private static final float ON_FACE = 1f / 64f;
+
+    // the face of the block a quad lies on (see face()), -1 when it lies inside the block; vertices o to o + 3
+    public static int boundaryFace(float[] x, float[] y, float[] z, int o) {
+        float ax = x[o + 2] - x[o], ay = y[o + 2] - y[o], az = z[o + 2] - z[o];
+        float bx = x[o + 3] - x[o + 1], by = y[o + 3] - y[o + 1], bz = z[o + 3] - z[o + 1];
+        float nx = ay * bz - az * by, ny = az * bx - ax * bz, nz = ax * by - ay * bx;
+        if (!(nx * nx + ny * ny + nz * nz > 1e-12f)) return -1;
+        int face = face(nx, ny, nz);
+        float[] axis = face < 2 ? x : face < 4 ? y : z;
+        float plane = (face & 1) == 0 ? 0f : 1f;
+        for (int i = 0; i < 4; i++) if (Math.abs(axis[o + i] - plane) > ON_FACE) return -1;
+        return face;
+    }
+
     // x, y, z, u, v have four entries, color is r | g << 8 | b << 16 | a << 24 per vertex;
     // shade holds the per face factor the renderer baked into the vertex colours
     public void quad(float[] x, float[] y, float[] z, float[] u, float[] v, int[] color, float[] shade, Texture texture) {

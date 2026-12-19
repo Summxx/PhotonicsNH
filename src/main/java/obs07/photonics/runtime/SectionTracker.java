@@ -59,6 +59,8 @@ final class SectionTracker {
         // far, its looks go to nearer blocks: its blocks use their base model
         boolean demoted;
         int next;
+        // set by advance(): the blocks left wait for captures to be read back, not for time
+        boolean waits;
     }
 
     // when a section may be copied again, and what its last copy was
@@ -471,15 +473,20 @@ final class SectionTracker {
     private boolean fill(World world, Resolver resolver, Compiler compiler, int cx, int cy, int cz, long now, long deadline,
         int maxBacklog) {
         // sections whose blocks are still being resolved come first
+        boolean freshWaits = false;
         for (Iterator<Job> it = active.values().iterator(); it.hasNext();) {
             Job job = it.next();
-            if (!advance(world, resolver, job, deadline)) return false;
+            if (!advance(world, resolver, job, deadline)) {
+                if (!job.waits) return false;
+                freshWaits |= fresh(job.key);
+                continue;
+            }
             it.remove();
             finish(world, resolver, compiler, job);
         }
         boolean noSky = world.provider.hasNoSky;
         boolean scanned = false;
-        while (!pending.isEmpty() && compiler.backlog() < maxBacklog) {
+        while (!pending.isEmpty() && compiler.backlog() < maxBacklog && active.size() < WAITING_JOBS) {
             if (System.nanoTime() >= deadline) return false;
             boolean exhausted = newTaken == newCount && againTaken == againCount;
             if (exhausted || (!scanned && now - lastScan > SCAN_INTERVAL)) {
@@ -491,13 +498,13 @@ final class SectionTracker {
                 scanned = true;
                 if (newCount == 0 && againCount == 0) break;
             }
-            if (scanned) loading = newCount > 0;
+            if (scanned) loading = newCount > 0 || freshWaits;
             boolean haveNew = newTaken < newCount, haveAgain = againTaken < againCount;
             // while the world comes in, sections never sent get three turns in four
             boolean takeNew = haveNew && (!haveAgain || (loading ? (++turn & 3) != 0 : newFirst));
             long best = takeNew ? newKeys[newTaken++] : againKeys[againTaken++];
-            // the queue may have changed since the scan
-            if (!pending.contains(best) || fresh(best) != takeNew) continue;
+            // the queue may have changed since the scan; a section whose copy waits for captures is not copied anew
+            if (!pending.contains(best) || fresh(best) != takeNew || active.containsKey(best)) continue;
             newFirst = !newFirst;
             pending.remove(best);
             long dx = x(best) - cx, dy = y(best) - cy, dz = z(best) - cz;
@@ -505,13 +512,18 @@ final class SectionTracker {
             if (job != null) {
                 if (!advance(world, resolver, job, deadline)) {
                     active.put(best, job);
-                    return false;
+                    if (!job.waits) return false;
+                    if (takeNew) loading = freshWaits = true;
+                    continue;
                 }
                 finish(world, resolver, compiler, job);
             }
         }
         return true;
     }
+
+    // sections that may wait at once for captures to be read back
+    private static final int WAITING_JOBS = 64;
 
     // one pass over the queue: the nearest sections never sent, and the nearest ones to copy again
     private void scan(int cx, int cy, int cz, long now) {
@@ -556,9 +568,14 @@ final class SectionTracker {
     // has the section copied again when the world shows something else
     private void recheck(World world, Resolver resolver, int cx, int cy, int cz, long deadline) {
         boolean first = true;
+        // cells of the section passed over: their capture is not read back
+        int from = 0;
+        boolean waits = false;
         while ((first || System.nanoTime() < deadline) && !recheck.isEmpty() && !resolver.variants.full()) {
             first = false;
             if (!rechecking || !recheck.contains(recheckKey)) {
+                from = 0;
+                waits = false;
                 long best = Long.MAX_VALUE;
                 for (long key : recheck) {
                     long dx = x(key) - cx, dy = y(key) - cy, dz = z(key) - cz;
@@ -573,9 +590,11 @@ final class SectionTracker {
             long key = recheckKey;
             if (active.containsKey(key)) return;
             ResolvedCells cells = resolved.get(key);
-            int k = 0;
+            int k = from;
             if (cells != null) while (k < cells.size() && (cells.flags[k] & ResolvedCells.RECHECK) == 0) k++;
             if (cells == null || k == cells.size()) {
+                // asked again in the next frame
+                if (cells != null && waits) return;
                 recheck.remove(key);
                 rechecking = false;
                 if (relit.remove(key) && known.contains(key)) {
@@ -597,7 +616,12 @@ final class SectionTracker {
                 resolver.near = true;
                 resolver.demoted = false;
                 resolver.previous = (cells.flags[k] & ResolvedCells.APPROX) != 0 ? 0 : Math.max(cells.state[k], 0);
-                resolver.resolve(world, base, wx, wy, wz);
+                if (resolver.waiting(wx, wy, wz) || resolver.resolve(world, base, wx, wy, wz) == Resolver.WAIT) {
+                    cells.flags[k] |= ResolvedCells.RECHECK;
+                    from = k + 1;
+                    waits = true;
+                    continue;
+                }
                 rechecks++;
                 // a look refused for want of room still has a name and a light to compare
                 differs = resolver.lookKey != cells.look[k] && resolver.lookKey != LookCache.NONE;
@@ -727,14 +751,18 @@ final class SectionTracker {
 
     private final Set<Long> retry = new HashSet<>();
 
-    // resolves the remaining blocks of a job; false when the time ran out first
+    // Resolves the remaining blocks of a job; false when the time ran out first, or, with job.waits, when the
+    // blocks left wait for captures to be read back: they are asked again from the first of them.
     private boolean advance(World world, Resolver resolver, Job job, long deadline) {
         int sx = x(job.key) << 4, sy = y(job.key) << 4, sz = z(job.key) << 4;
         int seconds = (int) (System.nanoTime() / 1_000_000_000L);
+        int waiting = -1;
+        job.waits = false;
         while (job.next < job.ctx.length) {
             int k = job.next;
             int cell = job.ctx[k];
-            if (job.ctxState[k] == 0) {
+            boolean open = job.ctxState[k] == 0;
+            if (open) {
                 int wx = sx + (cell & 15), wy = sy + ((cell >> 4) & 15), wz = sz + (cell >> 8);
                 int base = job.ctxBase[k];
                 StateRegistry.State state = resolver.states.get(base);
@@ -748,16 +776,29 @@ final class SectionTracker {
                     resolver.near = job.near;
                     resolver.demoted = job.demoted;
                     resolver.previous = job.ctxPrevious[k];
-                    int result = 0;
+                    int result = resolver.waiting(wx, wy, wz) ? Resolver.WAIT : 0;
                     // a look the cache knows needs no capture
-                    if (job.ctxLook[k] != LookCache.NONE) {
+                    if (result == 0 && job.ctxLook[k] != LookCache.NONE) {
+                        long restoreStart = System.nanoTime();
                         result = resolver.restore(world, base, job.ctxLook[k], wx, wy, wz);
+                        resolver.perf.count("restore", System.nanoTime() - restoreStart);
                         if (result != 0 && !resolver.degraded) cacheLooks++;
                     }
                     byte flags = (byte) (job.ctxFlags[k] & ~(ResolvedCells.DEGRADED | ResolvedCells.APPROX));
-                    if (result == 0) {
+                    boolean capture = result == 0;
+                    if (capture) result = resolver.resolve(world, base, wx, wy, wz);
+                    if (result == Resolver.WAIT) {
+                        // the blocks after it do not wait for it
+                        if (waiting < 0) waiting = k;
+                        job.next++;
+                        if (System.nanoTime() >= deadline && job.next < job.ctx.length) {
+                            job.next = waiting;
+                            return false;
+                        }
+                        continue;
+                    }
+                    if (capture) {
                         if (job.ctxLook[k] != LookCache.NONE) askedUnkept++;
-                        result = resolver.resolve(world, base, wx, wy, wz);
                         job.ctxLook[k] = resolver.lookKey;
                         flags = ResolvedCells.light(resolver.lit, resolver.litLevel);
                         // a block that gets a new look at every capture is left alone for a while
@@ -778,9 +819,15 @@ final class SectionTracker {
                 job.cells[cell] = Math.max(job.ctxState[k], 0);
             }
             job.next++;
-            if (System.nanoTime() >= deadline && job.next < job.ctx.length) return false;
+            if (open && System.nanoTime() >= deadline && job.next < job.ctx.length) {
+                if (waiting >= 0) job.next = waiting;
+                return false;
+            }
         }
-        return true;
+        if (waiting < 0) return true;
+        job.next = waiting;
+        job.waits = true;
+        return false;
     }
 
     private void finish(World world, Resolver resolver, Compiler compiler, Job job) {

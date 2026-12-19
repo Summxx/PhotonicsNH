@@ -36,6 +36,8 @@ final class CacheStore {
 
     // hash of the sprites of the block atlas and their places, 0 when it could not be read
     static volatile long atlasSignature;
+    // number of the last stitch of the block atlas: what captures measured of the textures holds until the next one
+    static volatile int stitch;
 
     private final LookCache cache;
     private final ExecutorService io = Executors.newSingleThreadExecutor(task -> {
@@ -50,6 +52,8 @@ final class CacheStore {
     private volatile CacheFile.Result loaded;
     private volatile int loadedGeneration;
     private long lastSave;
+    // the stitch the file of this world was accepted for
+    private int openStitch;
     private boolean warnedWrite, warnedSignature;
     long fileSections, fileLooks;
 
@@ -82,8 +86,9 @@ final class CacheStore {
         }
         fileSections = result.snapshot.sections.size();
         fileLooks = result.snapshot.looks.size();
-        cache.merge(result.snapshot);
-        Boot.LOG.info("Look cache read: {} sections, {} looks from {}", fileSections, fileLooks, file);
+        cache.merge(result.snapshot, openStitch);
+        Boot.LOG.info("Look cache read: {} sections, {} looks ({} with what their capture measured) from {}", fileSections, fileLooks,
+            result.snapshot.facts.size(), file);
     }
 
     private void open(World now) {
@@ -93,6 +98,7 @@ final class CacheStore {
         fileSections = fileLooks = 0;
         lastSave = System.currentTimeMillis();
         if (!ENABLED) return;
+        openStitch = stitch;
         long signature = signature();
         if (signature == 0) {
             if (!warnedSignature) Boot.LOG.warn("The block atlas could not be described: looks are not kept on disk");
@@ -140,7 +146,7 @@ final class CacheStore {
         long signature = signature();
         if (signature == 0) return;
         if (!wait) tracker.checkpoint();
-        final LookCache.Snapshot snapshot = cache.snapshot();
+        final LookCache.Snapshot snapshot = cache.snapshot(stitch);
         if (snapshot.sections.isEmpty()) return;
         final Path to = file;
         Future<?> done = io.submit(() -> {
@@ -148,9 +154,10 @@ final class CacheStore {
                 CacheFile.write(to, signature, snapshot);
                 if (wait) {
                     Boot.LOG.info(
-                        "Look cache written: {} sections, {} looks, {} KiB in {}",
+                        "Look cache written: {} sections, {} looks ({} with what their capture measured), {} KiB in {}",
                         snapshot.sections.size(),
                         snapshot.looks.size(),
+                        snapshot.facts.size(),
                         to.toFile().length() >> 10,
                         to);
                 }
@@ -233,6 +240,7 @@ final class CacheStore {
 
     // describes the block atlas after a stitch
     static long describe(TextureMap map) {
+        stitch++;
         try {
             if (sprites == null) {
                 Field found;

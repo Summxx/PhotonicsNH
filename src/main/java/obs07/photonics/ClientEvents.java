@@ -6,6 +6,7 @@ import net.minecraft.client.Minecraft;
 import net.minecraftforge.client.event.RenderGameOverlayEvent;
 import net.minecraftforge.client.event.TextureStitchEvent;
 import net.minecraftforge.event.world.WorldEvent;
+import obs07.photonics.core.GlSupport;
 import obs07.photonics.runtime.Engine;
 import obs07.photonics.runtime.WorldWatcher;
 
@@ -37,7 +38,9 @@ public class ClientEvents {
     // registered on the FML bus
     @SubscribeEvent
     public void onClientTick(TickEvent.ClientTickEvent event) {
-        if (event.phase == TickEvent.Phase.END) Engine.INSTANCE.clientTick();
+        if (event.phase != TickEvent.Phase.END) return;
+        Engine.INSTANCE.clientTick();
+        GlSupport.notice();
     }
 
     @SubscribeEvent

@@ -2,6 +2,7 @@ package obs07.photonics.hooks;
 
 import org.lwjgl.opengl.GL43;
 
+import com.gtnewhorizons.angelica.glsm.backend.BackendManager;
 import com.gtnewhorizons.angelica.glsm.texture.InternalTextureFormat;
 
 import net.coderbot.iris.Iris;
@@ -13,16 +14,18 @@ import net.coderbot.iris.postprocess.BufferFlipper;
 import net.coderbot.iris.postprocess.ProgramBuildContext;
 import net.coderbot.iris.shaderpack.ProgramSet;
 import net.coderbot.iris.shaderpack.ShaderPack;
+import obs07.photonics.shader.Tuning;
 import obs07.photonics.core.Boot;
+import obs07.photonics.core.GlSupport;
 import obs07.photonics.mixins.early.ShaderPackAccessor;
 import obs07.photonics.runtime.Engine;
 import obs07.photonics.shader.Directives;
+import obs07.photonics.shader.StorageBindings;
 
 // Program building and frame side, render thread.
 public final class RenderHooks {
 
-    private static final String[] BLOCKS = { "root_uniform", "cb_block", "ph_light_list", "ph_light_list_mapping",
-        "light_registry_block", "ph_bake_block", "ph_bake_epoch_block" };
+    private static final String[] BLOCKS = StorageBindings.BLOCKS;
     // targets of the lighting pass that programs read as radiosity_<name> and prev_radiosity_<name>
     private static final String[] TARGETS = { "position", "normal", "direct", "direct_soft" };
     // the same for the RESTIR passes, then the targets of its denoiser, read as <name> and prev_<name>
@@ -38,6 +41,7 @@ public final class RenderHooks {
     private RenderHooks() {}
 
     public static void addUniforms(DynamicUniformHolder uniforms) {
+        if (Tuning.skip("uniforms")) return;
         try {
             Engine engine = Engine.INSTANCE;
             uniforms.uniform3f(UniformUpdateFrequency.PER_FRAME, "world_offset", engine::worldOffset);
@@ -72,6 +76,7 @@ public final class RenderHooks {
     }
 
     public static void addImages(ImageHolder images) {
+        if (Tuning.skip("images") || !GlSupport.ok()) return;
         for (int i = 0; i < IMAGES.length; i++) {
             final int index = i;
             try {
@@ -92,6 +97,7 @@ public final class RenderHooks {
 
     // the targets of the lighting pass, for the programs that declare them
     public static void addSamplers(SamplerHolder samplers) {
+        if (Tuning.skip("samplers")) return;
         samplersHooked = true;
         for (int i = 0; i < TARGETS.length; i++) {
             final int index = i;
@@ -136,6 +142,7 @@ public final class RenderHooks {
 
     // a part of the frame begins, for the frame timer
     public static void mark(String part) {
+        if (Tuning.skip("timer")) return;
         try {
             Engine.INSTANCE.mark(part);
         } catch (Throwable t) {
@@ -149,7 +156,7 @@ public final class RenderHooks {
 
     // points the Photonics storage blocks of a freshly built program at their binding points
     public static void bindBlocks(int program) {
-        if (program <= 0) return;
+        if (program <= 0 || BackendManager.RENDER_BACKEND.isSDLGPU() || !GlSupport.ok()) return;
         try {
             int[] indices = Engine.bindings();
             for (int i = 0; i < BLOCKS.length; i++) {
@@ -221,5 +228,10 @@ public final class RenderHooks {
 
     public static void beginFrame(Object pipeline) {
         Engine.INSTANCE.beginFrame(pipeline);
+    }
+
+    public static void afterShadows() {
+        if (Tuning.skip("blocks")) return;
+        Engine.INSTANCE.afterShadows();
     }
 }

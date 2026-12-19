@@ -24,6 +24,12 @@ public final class Pace {
         return newLookReplacedAnother ? Math.min(strikes + STRIKE, 120) : Math.max(strikes - 1, 0);
     }
 
+    // Time a frame may give to copying and capturing sections while the structure fills: a share of the frame
+    // without the mod's own time, within bounds.
+    public static long fillBudget(float share, long frameNanos, long modNanos, long min, long max) {
+        return Math.max(min, Math.min(Math.max(min, max), (long) (share * Math.max(0L, frameNanos - modNanos))));
+    }
+
     // seconds a block keeps its current look without being captured again, 0 when it is not frozen.
     // Three new looks in a row freeze it; a block that goes on changing is left alone for longer.
     public static int freezeSeconds(int strikes) {

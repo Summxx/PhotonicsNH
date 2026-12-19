@@ -2,6 +2,7 @@ package obs07.photonics.rt;
 
 import java.nio.ByteBuffer;
 import java.util.Arrays;
+import java.util.HashMap;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.Map;
@@ -9,10 +10,8 @@ import java.util.zip.DataFormatException;
 import java.util.zip.Deflater;
 import java.util.zip.Inflater;
 
-// What was captured, kept apart from the structure: the look of each captured block by position, and the
-// voxel model of each look. Survives a section being unloaded and the structure being rebuilt, and is
-// what the cache file holds. Blocks are named by a hash of their registry name and metadata, since the
-// ids of the structure do not last.
+// Captured looks by position, their voxel models and facts. Outlives unloaded sections and is what the cache file holds.
+// Blocks are keyed by a hash of registry name and metadata, structure ids do not last.
 public final class LookCache {
 
     // look of a cell: not known, the model of its block and metadata, nothing drawn; anything else names a model
@@ -68,10 +67,12 @@ public final class LookCache {
 
         public final Map<Long, Section> sections;
         public final Map<Long, byte[]> looks;
+        public final Map<Long, LookFacts> facts;
 
-        public Snapshot(Map<Long, Section> sections, Map<Long, byte[]> looks) {
+        public Snapshot(Map<Long, Section> sections, Map<Long, byte[]> looks, Map<Long, LookFacts> facts) {
             this.sections = sections;
             this.looks = looks;
+            this.facts = facts;
         }
     }
 
@@ -79,6 +80,9 @@ public final class LookCache {
     private final long maxLookBytes;
     private final LinkedHashMap<Long, Section> sections = new LinkedHashMap<>();
     private final LinkedHashMap<Long, byte[]> looks = new LinkedHashMap<>(256, 0.75f, true);
+    // by look, all measured on the textures named by factsTextures (0: none yet)
+    private final HashMap<Long, LookFacts> facts = new HashMap<>();
+    private long factsTextures;
     private int cells;
     private long lookBytes;
     private boolean changed;
@@ -154,11 +158,30 @@ public final class LookCache {
         looks.put(key, Arrays.copyOf(packed, length));
         lookBytes += length;
         changed = true;
-        Iterator<byte[]> eldest = looks.values().iterator();
+        Iterator<Map.Entry<Long, byte[]>> eldest = looks.entrySet().iterator();
         while (lookBytes > maxLookBytes && looks.size() > 1) {
-            lookBytes -= eldest.next().length;
+            Map.Entry<Long, byte[]> gone = eldest.next();
+            lookBytes -= gone.getValue().length;
+            facts.remove(gone.getKey());
             eldest.remove();
         }
+    }
+
+    // What the capture of a look measured. textures names the state of the textures it read (never 0): facts
+    // are kept for one such state only, a new one drops the others.
+    public synchronized void putFacts(long stable, long look, LookFacts found, long textures) {
+        if (textures == 0) return;
+        if (textures != factsTextures) {
+            facts.clear();
+            factsTextures = textures;
+        }
+        facts.put(lookKey(stable, look), found);
+        changed = true;
+    }
+
+    // null when the look was not measured on these textures
+    public synchronized LookFacts facts(long stable, long look, long textures) {
+        return textures != 0 && textures == factsTextures ? facts.get(lookKey(stable, look)) : null;
     }
 
     // the voxel model of a look, null when it is not kept
@@ -190,17 +213,26 @@ public final class LookCache {
         return unpack(data) != null;
     }
 
-    public synchronized Snapshot snapshot() {
+    // textures: the state of the textures now, facts measured on another one are left out
+    public synchronized Snapshot snapshot(long textures) {
         changed = false;
-        return new Snapshot(new LinkedHashMap<>(sections), new LinkedHashMap<>(looks));
+        return new Snapshot(new LinkedHashMap<>(sections), new LinkedHashMap<>(looks),
+            textures != 0 && textures == factsTextures ? new HashMap<>(facts) : new HashMap<Long, LookFacts>());
     }
 
     // adds what a cache file held; what is already known wins. Sections from a file were not followed.
-    public synchronized void merge(Snapshot loaded) {
+    // textures: the state of the textures the file was accepted for.
+    public synchronized void merge(Snapshot loaded, long textures) {
         for (Map.Entry<Long, byte[]> e : loaded.looks.entrySet()) {
             if (looks.containsKey(e.getKey())) continue;
             looks.put(e.getKey(), e.getValue());
             lookBytes += e.getValue().length;
+        }
+        if (textures != 0 && (facts.isEmpty() || textures == factsTextures)) {
+            factsTextures = textures;
+            for (Map.Entry<Long, LookFacts> e : loaded.facts.entrySet()) {
+                if (looks.containsKey(e.getKey()) && !facts.containsKey(e.getKey())) facts.put(e.getKey(), e.getValue());
+            }
         }
         for (Map.Entry<Long, Section> e : loaded.sections.entrySet()) {
             if (sections.containsKey(e.getKey())) continue;
@@ -213,6 +245,7 @@ public final class LookCache {
     public synchronized void clear() {
         sections.clear();
         looks.clear();
+        facts.clear();
         cells = 0;
         lookBytes = 0;
         changed = false;
@@ -236,5 +269,9 @@ public final class LookCache {
 
     public synchronized long lookBytes() {
         return lookBytes;
+    }
+
+    public synchronized int facts() {
+        return facts.size();
     }
 }

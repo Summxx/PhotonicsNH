@@ -559,6 +559,49 @@ class LightsTest {
         for (int p = 0; p < second.count; p++) assertEquals(p, third.mapping[p]);
     }
 
+    // Which lights a place lists must not depend on the order they came in (the sections copied first) nor on the
+    // indices they keep from the lists before: a dense base, its lights in two orders, then again over the first list
+    @Test
+    void gridDoesNotDependOnTheOrderOfTheLights() {
+        Random random = new Random(7);
+        LightDefs.Light red = light(1f, 0.1f, 0.15f, 45f, 12f, 1f), blue = light(0.1f, 0.3f, 1f, 45f, 12f, 1f);
+        World world = new World();
+        java.util.HashSet<Long> taken = new java.util.HashSet<>();
+        while (world.at.size() < 2500) {
+            int x = 208 + random.nextInt(96), y = 232 + random.nextInt(48), z = 208 + random.nextInt(96);
+            if (taken.add(LightCompiler.position(x, y, z))) world.add(x, y, z, random.nextBoolean() ? red : blue, 150);
+        }
+        World shuffled = new World();
+        List<Integer> order = new ArrayList<>();
+        for (int i = 0; i < world.at.size(); i++) order.add(i);
+        java.util.Collections.shuffle(order, random);
+        for (int i : order) shuffled.add(world.at.get(i)[0], world.at.get(i)[1], world.at.get(i)[2], world.kind.get(i), world.id.get(i));
+        for (boolean smooth : new boolean[] { true, false }) {
+            LightCompiler.Result a = LightCompiler.compile(world.snapshot(1), 256, 256, 256, 0, 0, 0, 16000, 64, null, 0.02f, 0.5f, true, 8, false, smooth);
+            LightCompiler.Result b = LightCompiler.compile(shuffled.snapshot(1), 256, 256, 256, 0, 0, 0, 16000, 64, null, 0.02f, 0.5f, true, 8, false, smooth);
+            LightCompiler.Result c = LightCompiler.compile(shuffled.snapshot(2), 256, 256, 256, 0, 0, 0, 16000, 64, a, 0.02f, 0.5f, true, 8, false, smooth);
+            assertTrue(a.fullNodes > 100, a.fullNodes + " crowded");
+            int lit = 0;
+            for (int node = 0; node < a.nodeStart.length - 1; node++) {
+                List<String> listed = listed(a, node);
+                if (!listed.isEmpty()) lit++;
+                assertEquals(listed, listed(b, node), "node " + node + (smooth ? ", smooth grid" : ""));
+                assertEquals(listed, listed(c, node), "node " + node + (smooth ? ", smooth grid" : "") + ", indices of the list before");
+            }
+            assertTrue(lit > 500, lit + " nodes lit");
+        }
+    }
+
+    // the lights of a node in its order, by position, with the corners that kept them
+    private static List<String> listed(LightCompiler.Result result, int node) {
+        List<String> out = new ArrayList<>();
+        for (int e = result.nodeStart[node]; e < result.nodeStart[node + 1]; e++) {
+            int entry = result.nodeLights[e];
+            out.add(result.position[entry & 0xffff] + ":" + (entry >>> 16));
+        }
+        return out;
+    }
+
     @Test
     void onlyChangedRowsAreSentAgain() {
         Random random = new Random(5);

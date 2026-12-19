@@ -61,6 +61,7 @@ public class PipelineMixin {
     private void photonics$world(net.minecraft.client.renderer.EntityRenderer renderer,
         com.gtnewhorizons.angelica.compat.mojang.Camera camera, CallbackInfo ci) {
         RenderHooks.mark("world");
+        RenderHooks.afterShadows();
     }
 
     @Inject(method = "beginTranslucents", at = @At("HEAD"), require = 0)

@@ -9,6 +9,7 @@ import java.util.List;
 import java.util.Properties;
 import java.util.concurrent.ConcurrentHashMap;
 
+import com.gtnewhorizons.angelica.glsm.backend.BackendManager;
 import net.coderbot.iris.shaderpack.StringPair;
 import com.google.common.collect.ImmutableList;
 
@@ -19,6 +20,8 @@ import net.coderbot.iris.shaderpack.preprocessor.JcppProcessor;
 import net.coderbot.iris.shaderpack.option.ShaderPackOptions;
 import net.coderbot.iris.shaderpack.preprocessor.PropertiesPreprocessor;
 import obs07.photonics.core.Boot;
+import obs07.photonics.core.GlSupport;
+import obs07.photonics.runtime.Engine;
 import obs07.photonics.shader.Directives;
 import obs07.photonics.shader.HalfRes;
 import obs07.photonics.shader.Includes;
@@ -31,6 +34,8 @@ import obs07.photonics.shader.Tuning;
 import obs07.photonics.shader.OfficialJar;
 import obs07.photonics.shader.PackBlockIds;
 import obs07.photonics.shader.RequiredUniforms;
+import obs07.photonics.shader.SdlFetch;
+import obs07.photonics.shader.StorageBindings;
 
 // Shader loading side: defines, virtual include files, directives. Called from worker threads too.
 public final class ShaderHooks {
@@ -41,7 +46,7 @@ public final class ShaderHooks {
     private ShaderHooks() {}
 
     public static Iterable<StringPair> standardDefines(Iterable<StringPair> original) {
-        if (!Boot.ready()) return original;
+        if (!Boot.ready() || !GlSupport.ok()) return original;
         List<StringPair> defines = new ArrayList<>();
         for (StringPair pair : original) defines.add(pair);
         defines.add(new StringPair("PHOTONICS", ""));
@@ -99,15 +104,47 @@ public final class ShaderHooks {
         return null;
     }
 
+    private static final java.util.concurrent.atomic.AtomicInteger TRACED = new java.util.concurrent.atomic.AtomicInteger();
+
+    // debug.skip=trace: the first line each rewrite changes, for the first programs
+    private static void traceChange(String step, String before, String after) {
+        if (before == after || before.equals(after) || !Tuning.skip("trace") || TRACED.incrementAndGet() > 80) return;
+        String[] a = before.split("\n", -1), b = after.split("\n", -1);
+        int changed = 0;
+        for (int i = 0; i < Math.min(a.length, b.length); i++) {
+            if (a[i].equals(b[i])) continue;
+            if (changed++ < 3) Boot.LOG.info("trace {} line {} of {}: [{}] -> [{}]", step, i, a.length, a[i].trim(), b[i].trim());
+        }
+        Boot.LOG.info("trace {}: {} lines changed, {} -> {} lines, program starts [{}]", step, changed, a.length, b.length,
+            before.substring(0, Math.min(80, before.length())).replace('\n', ' '));
+    }
+
     // runs on the preprocessed text of every program, whether it came from the disk cache or not
     public static String afterPreprocess(String source, Object defines) {
         if (source == null) return null;
+        if (Tuning.skip("text")) return source;
         // every source: a program may include a file of the mod (the samplers) without reading the structure
-        String out = Literals.normalize(RequiredUniforms.apply(source));
-        if (out.contains(Literals.PHOTONICS_MARKER)) {
+        String out = Tuning.skip("required") ? source : RequiredUniforms.apply(source);
+        traceChange("required", source, out);
+        if (!Tuning.skip("literals")) {
+            String before = out;
+            out = Literals.normalize(out);
+            traceChange("literals", before, out);
+        }
+        Directives directives = directivesOf(defines);
+        if (BackendManager.RENDER_BACKEND.isSDLGPU()) {
+            if (!Tuning.skip("bindings")) out = StorageBindings.apply(out, Engine.bindings());
+            if (!Tuning.skip("fetch")) out = SdlFetch.apply(out);
+            // debug.skip hwmod / hwpack: hardware rays only in the pack's programs / only in the mod's passes (which pass no defines)
+            if (obs07.photonics.shader.HwTrace.on()) {
+                out = Tuning.skip(defines == null || MOD_PASS.get() ? "hwmod" : "hwpack") ? obs07.photonics.shader.HwTrace.applySoft(out)
+                    : obs07.photonics.shader.HwTrace.apply(out);
+            }
+        }
+        if (out.contains(Literals.PHOTONICS_MARKER) && !Tuning.skip("masks")) {
             Masks.Result masks = Masks.widen(out);
+            traceChange("masks", out, masks.source);
             out = masks.source;
-            Directives directives = directivesOf(defines);
             if (directives != null) {
                 directives.structureReaders.incrementAndGet();
                 directives.masksWidened.addAndGet(masks.widened);
@@ -118,6 +155,8 @@ public final class ShaderHooks {
     }
 
     public static Directives parseDirectives(String contents, ShaderPackOptions options, Iterable<StringPair> environment) {
+        // off whatever the pack says: the context cannot run it
+        if (!GlSupport.ok()) return new Directives();
         Directives directives;
         try {
             Properties properties = new Properties();
@@ -245,7 +284,7 @@ public final class ShaderHooks {
         GI_SOURCES.remove();
         RESTIR_SOURCES.remove();
         try {
-            if (!Boot.ready()) return starts;
+            if (!Boot.ready() || !GlSupport.ok()) return starts;
             if ((!GI_ENABLED || giBlocked != null) && (!LAMPS_ENABLED || lampsBlocked != null)) return starts;
             if (!Files.exists(root.resolve("photonics/shader_interface.glsl"))) return starts;
             ImmutableList.Builder<AbsolutePackPath> all = ImmutableList.builder();
@@ -317,6 +356,9 @@ public final class ShaderHooks {
     // parts of the lighting pass when the graphics card traces the lamp shadows: the pass without lamp light,
     // which also writes where each pixel is, and the pass of the lamps alone, which reads what the trace saw
     public static final int WHOLE = 0, PLACE = 1, LAMPS = 2;
+    // the lighting pass drawn as two (lamp.split): the indirect rays alone, then the lamps alone, which also write
+    // the targets; each program is smaller than the whole one, and the graphics card runs more pixels of it at once
+    public static final int INDIRECT_ALONE = 3, LAMPS_ALONE = 4;
 
     // scale: pixels of the screen per pixel of the lighting pass along an axis
     public static String passSource(Directives directives, String file, int dimension, int scale) {
@@ -325,6 +367,9 @@ public final class ShaderHooks {
 
     // a pass file through the pack's include processor and the preprocessor, with the pack's defines but the
     // one left out (null for none), and the dimension define; null when the pack does not hold it
+    // set while a pass of the mod goes through the pack's preprocessor
+    private static final ThreadLocal<Boolean> MOD_PASS = ThreadLocal.withInitial(() -> false);
+
     private static String preprocessed(Directives directives, String file, int dimension, String left) {
         if (!(directives.includeProcessor instanceof IncludeProcessor) || !(directives.environment instanceof Iterable)) return null;
         ImmutableList<String> lines = ((IncludeProcessor) directives.includeProcessor).getIncludedFile(AbsolutePackPath.fromAbsolutePath(file));
@@ -336,7 +381,12 @@ public final class ShaderHooks {
             if (left == null || !left.equals(((StringPair) pair).getKey())) defines.add((StringPair) pair);
         }
         defines.add(new StringPair(dimension == -1 ? "NETHER" : dimension == 1 ? "END" : "OVERWORLD", ""));
-        return JcppProcessor.glslPreprocessSource(ShaderPackWorkarounds.apply(text.toString()), defines);
+        MOD_PASS.set(true);
+        try {
+            return JcppProcessor.glslPreprocessSource(ShaderPackWorkarounds.apply(text.toString()), defines);
+        } finally {
+            MOD_PASS.set(false);
+        }
     }
 
     // a pass file of the RESTIR mode as Photonics has it: only the start of the shadow rays above slopes and
@@ -348,10 +398,18 @@ public final class ShaderHooks {
     }
 
     public static String passSource(Directives directives, String file, int dimension, int scale, int part) {
-        String source = preprocessed(directives, file, dimension, part == PLACE ? "PH_ENABLE_BLOCKLIGHT" : part == LAMPS ? "PH_ENABLE_GI" : null);
+        boolean unlit = part == PLACE || part == INDIRECT_ALONE, drawn = part == WHOLE || part == LAMPS_ALONE;
+        String source = preprocessed(directives, file, dimension, unlit ? "PH_ENABLE_BLOCKLIGHT" : part == LAMPS || part == LAMPS_ALONE ? "PH_ENABLE_GI" : null);
         if (source == null) return null;
         source = LampSize.apply(SlopeBias.apply(afterPreprocess(source, null), Tuning.slopeBias), Tuning.lampSize, Tuning.softLamps);
-        if (GI_LIGHTING.equals(file) && directives.lampsTraced && part == WHOLE) {
+        if (BackendManager.RENDER_BACKEND.isSDLGPU() && !Tuning.skip("nobounds")) source = obs07.photonics.shader.LightBounds.history(obs07.photonics.shader.LightBounds.apply(source, directives.maxSamples));
+        if (Tuning.skip("trace")) { // debug: every ray misses at once, without walking the voxels
+            String stub = source.replaceFirst("void\\s+trace_ray\\s*\\(\\s*inout\\s+RayJob\\s+job\\s*,\\s*bool\\s+transparency\\s*\\)\\s*\\{",
+                    "void trace_ray(inout RayJob job, bool transparency) { job.result_hit = false; job.result_position = vec3(47823934.0) - world_offset; return;");
+            Boot.LOG.info("debug.skip trace: {} {}", file, stub.equals(source) ? "has no trace_ray" : "rays stubbed");
+            source = stub;
+        }
+        if (GI_LIGHTING.equals(file) && directives.lampsTraced && drawn) {
             if (Tuning.blendRays > 0 && !LampBlend.applies(source)) {
                 Boot.LOG.warn("lamp.blend.rays: the statements of the lighting pass were not found, lamps are traced as Photonics does");
             }
@@ -360,13 +418,14 @@ public final class ShaderHooks {
             }
         }
         // the pass without lamp light keeps the statements of Photonics, which it never runs; the pass that
-        // reads the trace has no use for the lamp cache
-        source = LampBlend.fade(LampBlend.apply(source, part == PLACE ? 0 : Tuning.blendRays, Tuning.blendRounds, Tuning.rows() > 1,
-            Tuning.lampDebug && part == WHOLE ? directives.maxSamples : 0, Tuning.smooth(), Tuning.lampCarry, Tuning.lampShare,
-            Tuning.lampCache && !cacheBlocked && part == WHOLE ? Tuning.lampCacheCell : 0f, Tuning.bake() && part == WHOLE ? Tuning.bakeRounds : 0,
-            Tuning.bakeCell), Tuning.lampFade && part != PLACE);
+        // reads the trace has no use for the lamp cache, nor has SDL GPU, where the drawn pass cannot read it back
+        boolean cache = Tuning.lampCache && !cacheBlocked && drawn && !BackendManager.RENDER_BACKEND.isSDLGPU();
+        source = LampBlend.fade(LampBlend.apply(source, unlit ? 0 : Tuning.blendRays, Tuning.blendRounds, Tuning.rows() > 1,
+            Tuning.lampDebug && drawn ? directives.maxSamples : 0, Tuning.smooth(), Tuning.lampCarry, Tuning.lampShare,
+            cache ? Tuning.lampCacheCell : 0f, Tuning.bake() && drawn ? Tuning.bakeRounds : 0,
+            Tuning.bakeCell), Tuning.lampFade && !unlit);
         if (!GI_LIGHTING.equals(file)) return source;
-        if (directives.lampsTraced && Tuning.lampSteady && part == WHOLE && !LampBlend.steadies(source)) {
+        if (directives.lampsTraced && Tuning.lampSteady && drawn && !LampBlend.steadies(source)) {
             Boot.LOG.warn("lamp.steady: the statements of the lighting pass were not found, histories are kept as Photonics does");
         }
         // the pass that spreads the lamp light tells surfaces apart by the normal the lighting pass stores
@@ -375,7 +434,50 @@ public final class ShaderHooks {
         source = HalfRes.apply(source, scale > 1);
         if (part == PLACE) return obs07.photonics.shader.LampRt.place(source);
         if (part == LAMPS) return obs07.photonics.shader.LampRt.lamps(source, Tuning.rtFixed, Tuning.rtFrames);
-        return source;
+        // not on SDL GPU, where the image writes of the indirect rays are split off into a compute pass
+        if (Tuning.lampRate > 1 && directives.lampsTraced && !BackendManager.RENDER_BACKEND.isSDLGPU()) {
+            if (drawn && !obs07.photonics.shader.LampRate.applies(source)) {
+                Boot.LOG.warn("lamp.rate: the loop of the lamp blend was not found, every pixel is traced every frame");
+            }
+            source = obs07.photonics.shader.LampRate.apply(source, Tuning.lampRate, drawn, part != LAMPS_ALONE && !Tuning.skip("rategi"));
+        }
+        return debugOutputs(source);
+    }
+
+    // debug: lightclamp keeps the pass but cleans what it writes, lightzero draws it writing nothing but zeros
+    private static String debugOutputs(String source) {
+        for (String part : new String[] {"sample_indirect", "sample_direct"}) {
+            if (!Tuning.skip("no" + part)) continue;
+            String cut = source.replaceAll("\\b" + part + "\\s*\\(\\s*\\)\\s*;", ";");
+            Boot.LOG.info("debug.skip no{}: {}", part, cut.equals(source) ? "call not found" : "call removed");
+            source = cut;
+        }
+        if (Tuning.skip("nohistory")) {
+            String cut = source.replaceFirst("Frag\\s+frag\\s*=\\s*ph_history\\s*\\(\\s*center\\s*\\)\\s*;", "Frag frag = NULL4;");
+            Boot.LOG.info("debug.skip nohistory: {}", cut.equals(source) ? "call not found" : "call removed");
+            source = cut;
+        }
+        if (Tuning.skip("noprocess")) {
+            String cut = source.replaceFirst("\\bph_process_direct\\s*\\(\\s*frag\\s*,[^;]*\\)\\s*;", ";");
+            Boot.LOG.info("debug.skip noprocess: {}", cut.equals(source) ? "call not found" : "call removed");
+            source = cut;
+        }
+        boolean clamp = Tuning.skip("lightclamp"), zero = Tuning.skip("lightzero");
+        if (!clamp && !zero) return source;
+        String renamed = source.replaceFirst("void\\s+main\\s*\\(\\s*\\)", "void ph_dbg_main()");
+        if (renamed.equals(source)) {
+            Boot.LOG.warn("debug.skip lightclamp/lightzero: no main in the lighting pass");
+            return source;
+        }
+        String body = zero
+            ? "    position_frag_out = vec4(0.0); normal_frag_out = vec4(0.0); direct_frag_out = vec4(0.0); direct_soft_frag_out = vec4(0.0, 0.0, 0.0, 1.0);\n"
+            : "    ph_dbg_main();\n"
+              + "    position_frag_out = mix(position_frag_out, vec4(0.0), isnan(position_frag_out));\n"
+              + "    normal_frag_out = mix(normal_frag_out, vec4(0.0), isnan(normal_frag_out));\n"
+              + "    direct_frag_out = clamp(mix(direct_frag_out, vec4(0.0), isnan(direct_frag_out)), -1.0e4, 1.0e4);\n"
+              + "    direct_soft_frag_out = clamp(mix(direct_soft_frag_out, vec4(0.0), isnan(direct_soft_frag_out)), -1.0e4, 1.0e4);\n";
+        Boot.LOG.info("debug.skip {}: lighting outputs {}", zero ? "lightzero" : "lightclamp", zero ? "zeroed" : "cleaned");
+        return renamed + "\nvoid main() {\n" + body + "}\n";
     }
 
     // adds the PH_* defines to the list the pack preprocesses its sources with

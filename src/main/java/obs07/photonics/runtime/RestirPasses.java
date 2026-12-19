@@ -51,6 +51,8 @@ final class RestirPasses implements Passes {
     final int denoiserDraws;
     private Program sampling, setup, lighting, accumulation, indirect, denoising;
     private final Program[] reuse = new Program[3];
+    // on SDL GPU: the image writes of the lighting pass, and the indirect pass, which only writes images
+    private SdlSplit lightingWrites, indirectWrites;
     private final int[][] textures = new int[2][6];
     // the reservoirs between the reuse passes, and the light of this frame before it is accumulated
     private int reservoirs, frameLight;
@@ -83,25 +85,29 @@ final class RestirPasses implements Passes {
         RestirPasses pass = new RestirPasses(context, directives.giActive, directives.denoiserDraws());
         try {
             String vertex = source(directives, ShaderHooks.GI_VERTEX, dimension);
-            pass.sampling = LightPasses.program("photonics_restir_sampling", vertex, source(directives, ShaderHooks.RESTIR_SAMPLING, dimension),
-                context, flipped);
-            pass.setup = LightPasses.program("photonics_restir_setup", vertex, source(directives, ShaderHooks.RESTIR_SETUP, dimension), context,
-                flipped);
+            pass.sampling = program("photonics_restir_sampling", vertex, source(directives, ShaderHooks.RESTIR_SAMPLING, dimension), context, flipped);
+            pass.setup = program("photonics_restir_setup", vertex, source(directives, ShaderHooks.RESTIR_SETUP, dimension), context, flipped);
             for (int i = 0; i < 3; i++) {
-                pass.reuse[i] = LightPasses.program("photonics_restir_reuse" + i, vertex,
-                    source(directives, ShaderHooks.RESTIR_REUSE[i], dimension), context, flipped);
+                pass.reuse[i] = program("photonics_restir_reuse" + i, vertex, source(directives, ShaderHooks.RESTIR_REUSE[i], dimension), context, flipped);
             }
-            pass.lighting = LightPasses.program("photonics_restir_lighting", vertex, source(directives, ShaderHooks.RESTIR_LIGHTING, dimension),
+            String lightingSource = source(directives, ShaderHooks.RESTIR_LIGHTING, dimension);
+            SdlSplit lightingSplit = SdlSplit.of("photonics_restir_lighting", lightingSource);
+            pass.lighting = LightPasses.program("photonics_restir_lighting", vertex, SdlSplit.raster(lightingSplit, lightingSource),
                 context, flipped);
-            pass.accumulation = LightPasses.program("photonics_restir_accumulation", vertex,
+            // it writes the gi images only when indirect light has a pass of its own
+            boolean separateGi = directives.giActive && !directives.combinedGi();
+            if (separateGi && lightingSplit != null) pass.lightingWrites = lightingSplit.build(context, flipped);
+            pass.accumulation = program("photonics_restir_accumulation", vertex,
                 source(directives, ShaderHooks.RESTIR_ACCUMULATION, dimension), context, flipped);
             // with the indirect rays combined into the lamp light there is no indirect pass, as in Photonics
-            if (directives.giActive && !directives.combinedGi()) {
-                pass.indirect = LightPasses.program("photonics_restir_indirect", vertex, source(directives, ShaderHooks.GI_INDIRECT, dimension),
-                    context, flipped);
+            if (separateGi) {
+                String indirectSource = source(directives, ShaderHooks.GI_INDIRECT, dimension);
+                SdlSplit indirectSplit = SdlSplit.of("photonics_restir_indirect", indirectSource);
+                if (indirectSplit != null) pass.indirectWrites = indirectSplit.build(context, flipped);
+                else pass.indirect = LightPasses.program("photonics_restir_indirect", vertex, indirectSource, context, flipped);
             }
             if (pass.denoiserDraws > 0) {
-                pass.denoising = LightPasses.program("photonics_restir_denoising", vertex,
+                pass.denoising = program("photonics_restir_denoising", vertex,
                     source(directives, ShaderHooks.RESTIR_DENOISING, dimension), context, flipped);
             }
             pass.createQuad();
@@ -117,6 +123,11 @@ final class RestirPasses implements Passes {
         String source = ShaderHooks.restirSource(directives, file, dimension);
         if (source == null) throw new IllegalStateException("the pack did not read " + file);
         return source;
+    }
+
+    // a pass that writes no image it needs: on SDL GPU it is drawn without its image writes
+    private static Program program(String name, String vertex, String fragment, ProgramBuildContext context, ImmutableSet<Integer> flipped) {
+        return LightPasses.program(name, vertex, SdlSplit.raster(SdlSplit.of(name, fragment), fragment), context, flipped);
     }
 
     // why the targets cannot be made at this size, null when they can or when the card does not say
@@ -202,7 +213,7 @@ final class RestirPasses implements Passes {
             buffers.put(GL30.GL_COLOR_ATTACHMENT0 + attachment++);
         }
         buffers.flip();
-        GL20.glDrawBuffers(buffers);
+        Clears.drawBuffers(id, buffers);
         int status = GL30.glCheckFramebufferStatus(GL30.GL_FRAMEBUFFER);
         if (status != GL30.GL_FRAMEBUFFER_COMPLETE) {
             GL30.glDeleteFramebuffers(id);
@@ -264,7 +275,7 @@ final class RestirPasses implements Passes {
     // draw buffers of a framebuffer to zero, the reservoirs to no light (output location 2)
     private void clear(int framebuffer, int... locations) {
         GL30.glBindFramebuffer(GL30.GL_FRAMEBUFFER, framebuffer);
-        for (int location : locations) GL30.glClearBuffer(GL11.GL_COLOR, location, location == R ? empty : zero);
+        for (int location : locations) Clears.color(location, location == R ? empty : zero);
     }
 
     @Override
@@ -329,6 +340,13 @@ final class RestirPasses implements Passes {
         GL11.glDrawArrays(GL11.GL_TRIANGLE_STRIP, 0, 4);
     }
 
+    // the image writes of a pass on SDL GPU, run before it is drawn
+    private void writes(int stage, SdlSplit split) {
+        // before the dispatch, which uses the program: that is where the samplers read their texture
+        this.stage = stage;
+        split.dispatch(width, height, customUniforms);
+    }
+
     // draws the passes; called where the pack's deferred programs are about to run
     @Override
     public void render() {
@@ -360,6 +378,7 @@ final class RestirPasses implements Passes {
             draw(REUSE2, reuse[2], betweenBuffer);
             timer.mark();
             engine.frames.mark("ph lighting");
+            if (lightingWrites != null) writes(LIGHTING, lightingWrites);
             draw(LIGHTING, lighting, lightingBuffer[write]);
             timer.mark();
             engine.frames.mark("ph accumulation");
@@ -371,6 +390,10 @@ final class RestirPasses implements Passes {
                 GL11.glColorMask(false, false, false, false);
                 draw(INDIRECT, indirect, betweenBuffer);
                 GL11.glColorMask(true, true, true, true);
+                if (renderTargets.getRenderTargetCount() > 15) renderTargets.get(15).markBothDirty();
+            } else if (indirectWrites != null) {
+                engine.frames.mark("ph indirect");
+                writes(INDIRECT, indirectWrites);
                 if (renderTargets.getRenderTargetCount() > 15) renderTargets.get(15).markBothDirty();
             }
             timer.mark();
@@ -432,6 +455,9 @@ final class RestirPasses implements Passes {
         }
         sampling = setup = lighting = accumulation = indirect = denoising = null;
         reuse[0] = reuse[1] = reuse[2] = null;
+        if (lightingWrites != null) lightingWrites.destroy();
+        if (indirectWrites != null) indirectWrites.destroy();
+        lightingWrites = indirectWrites = null;
         if (vao != 0) GL30.glDeleteVertexArrays(vao);
         if (quad != 0) GL15.glDeleteBuffers(quad);
         vao = quad = 0;

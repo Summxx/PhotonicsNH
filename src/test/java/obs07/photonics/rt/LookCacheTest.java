@@ -7,9 +7,15 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.io.DataOutputStream;
+import java.io.OutputStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.Map;
 import java.util.Random;
+import java.util.zip.CRC32;
+import java.util.zip.CheckedOutputStream;
+import java.util.zip.DeflaterOutputStream;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -40,9 +46,22 @@ class LookCacheTest {
         return new LookCache.Section(blocks, index, stable, look, flags, true);
     }
 
+    // what a capture measured, with and without emissive texels and materials
+    static LookFacts facts(long seed) {
+        Random random = new Random(seed);
+        int measured = random.nextInt(8);
+        boolean materials = random.nextInt(3) == 0;
+        return new LookFacts(measured, random.nextBoolean() ? -1 : random.nextInt(0x1000000), random.nextFloat() * 6f, random.nextFloat(),
+            random.nextFloat() * 6f, random.nextFloat(), random.nextBoolean() ? -1 : random.nextInt(0x1000000), random.nextFloat(),
+            random.nextBoolean() ? -1 : random.nextInt(0x1000000), materials ? new String[] { "minecraft:glowstone", "mod:lamp" + seed } : null,
+            materials ? new int[] { 0, (int) seed } : null);
+    }
+
     static LookCache filled() {
         LookCache cache = new LookCache(100000, 1 << 24);
         for (int i = 0; i < 50; i++) cache.putLook(1000 + i % 5, LookCache.key(i), model(i));
+        // the last looks were not measured
+        for (int i = 0; i < 40; i++) cache.putFacts(1000 + i % 5, LookCache.key(i), facts(i), 1);
         for (int i = 0; i < 20; i++) cache.put(Structure.key(i, 4, -i), section(77 + i, 30 + i, i));
         return cache;
     }
@@ -129,16 +148,25 @@ class LookCacheTest {
     void fileRoundTrip(@TempDir Path dir) throws Exception {
         LookCache cache = filled();
         Path file = dir.resolve("sub").resolve("DIM0.phc");
-        CacheFile.write(file, 42L, cache.snapshot());
+        CacheFile.write(file, 42L, cache.snapshot(1));
         assertFalse(Files.exists(dir.resolve("sub").resolve("DIM0.phc.tmp")));
         CacheFile.Result result = CacheFile.read(file, 42L);
         assertNull(result.problem);
         assertEquals(20, result.snapshot.sections.size());
         assertEquals(50, result.snapshot.looks.size());
+        assertEquals(40, result.snapshot.facts.size());
 
         LookCache again = new LookCache(100000, 1 << 24);
-        again.merge(result.snapshot);
+        again.merge(result.snapshot, 7);
         for (int i = 0; i < 50; i++) assertArrayEquals(model(i), again.look(1000 + i % 5, LookCache.key(i)), "model " + i);
+        // what the captures measured comes back for the textures the file was accepted for
+        for (int i = 0; i < 50; i++) {
+            LookFacts read = again.facts(1000 + i % 5, LookCache.key(i), 7);
+            if (i < 40) assertEquals(facts(i), read, "facts " + i);
+            else assertNull(read);
+            assertNull(again.facts(1000 + i % 5, LookCache.key(i), 8));
+        }
+        assertEquals(40, again.facts());
         for (int i = 0; i < 20; i++) {
             LookCache.Section expected = section(77 + i, 30 + i, i), read = again.take(Structure.key(i, 4, -i));
             assertEquals(expected.blocks, read.blocks);
@@ -153,14 +181,155 @@ class LookCacheTest {
         LookCache busy = new LookCache(100000, 1 << 24);
         LookCache.Section mine = section(5, 3, 99);
         busy.put(Structure.key(0, 4, 0), mine);
-        busy.merge(CacheFile.read(file, 42L).snapshot);
+        busy.merge(CacheFile.read(file, 42L).snapshot, 7);
         assertEquals(5, busy.take(Structure.key(0, 4, 0)).blocks);
+    }
+
+    @Test
+    void factsHoldForOneStateOfTheTextures() {
+        LookCache cache = new LookCache(1000, 1 << 24);
+        cache.putLook(7, 100, model(1));
+        cache.putLook(7, 101, model(2));
+        assertNull(cache.facts(7, 100, 1));
+        cache.putFacts(7, 100, facts(1), 1);
+        cache.putFacts(7, 101, facts(2), 1);
+        assertEquals(facts(1), cache.facts(7, 100, 1));
+        assertNull(cache.facts(8, 100, 1));
+        // other textures: nothing measured before counts, and the first new measure drops the old ones
+        assertNull(cache.facts(7, 100, 2));
+        assertEquals(0, cache.snapshot(2).facts.size());
+        assertEquals(2, cache.snapshot(1).facts.size());
+        cache.putFacts(7, 101, facts(3), 2);
+        assertNull(cache.facts(7, 100, 2));
+        assertNull(cache.facts(7, 100, 1));
+        assertEquals(facts(3), cache.facts(7, 101, 2));
+        assertEquals(1, cache.facts());
+        // textures that are not known keep nothing
+        cache.putFacts(7, 100, facts(1), 0);
+        assertNull(cache.facts(7, 100, 0));
+        assertEquals(0, cache.snapshot(0).facts.size());
+        assertEquals(1, cache.facts());
+
+        // a file accepted before the textures changed does not replace what was measured since
+        LookCache.Snapshot file = filled().snapshot(1);
+        cache.merge(file, 1);
+        assertEquals(facts(3), cache.facts(7, 101, 2));
+        assertNull(cache.facts(1000, LookCache.key(0), 1));
+        assertNull(cache.facts(1000, LookCache.key(0), 2));
+        // the models of the file are taken all the same
+        assertTrue(cache.hasLook(1000, LookCache.key(0)));
+        // and what is known wins over the file
+        LookCache busy = new LookCache(100000, 1 << 24);
+        busy.putLook(1000, LookCache.key(0), model(0));
+        busy.putFacts(1000, LookCache.key(0), facts(99), 5);
+        busy.merge(file, 5);
+        assertEquals(facts(99), busy.facts(1000, LookCache.key(0), 5));
+        assertEquals(facts(1), busy.facts(1001, LookCache.key(1), 5));
+        busy.clear();
+        assertEquals(0, busy.facts());
+        assertNull(busy.facts(1001, LookCache.key(1), 5));
+    }
+
+    @Test
+    void factsLeaveWithTheirModel() {
+        LookCache cache = new LookCache(100, 20000);
+        for (int i = 0; i < 200; i++) {
+            cache.putLook(1, LookCache.key(i + 10), model(i));
+            cache.putFacts(1, LookCache.key(i + 10), facts(i), 1);
+        }
+        assertTrue(cache.looks() < 200);
+        assertTrue(cache.facts() <= cache.looks(), cache.facts() + " facts for " + cache.looks() + " looks");
+        assertNull(cache.facts(1, LookCache.key(10), 1));
+        assertEquals(facts(199), cache.facts(1, LookCache.key(209), 1));
+    }
+
+    // the layout of format 1: no facts
+    static void writeFormat1(Path file, long signature, LookCache.Snapshot snapshot) throws Exception {
+        try (OutputStream raw = Files.newOutputStream(file)) {
+            DataOutputStream head = new DataOutputStream(raw);
+            head.writeInt(CacheFile.MAGIC);
+            head.writeInt(1);
+            head.writeLong(signature);
+            head.flush();
+            CRC32 crc = new CRC32();
+            DeflaterOutputStream packed = new DeflaterOutputStream(raw);
+            DataOutputStream out = new DataOutputStream(new CheckedOutputStream(packed, crc));
+            out.writeInt(snapshot.looks.size());
+            out.writeInt(snapshot.sections.size());
+            for (Map.Entry<Long, byte[]> e : snapshot.looks.entrySet()) {
+                out.writeLong(e.getKey());
+                out.writeInt(e.getValue().length);
+                out.write(e.getValue());
+            }
+            for (Map.Entry<Long, LookCache.Section> e : snapshot.sections.entrySet()) {
+                LookCache.Section s = e.getValue();
+                out.writeLong(e.getKey());
+                out.writeLong(s.blocks);
+                out.writeInt(s.size());
+                for (int i = 0; i < s.size(); i++) out.writeShort(s.index[i]);
+                for (int i = 0; i < s.size(); i++) out.writeLong(s.stable[i]);
+                for (int i = 0; i < s.size(); i++) out.writeLong(s.look[i]);
+                out.write(s.flags, 0, s.size());
+            }
+            out.flush();
+            long sum = crc.getValue();
+            out.writeLong(sum);
+            out.flush();
+            packed.finish();
+        }
+    }
+
+    @Test
+    void filesOfTheFormatBeforeAreIgnored(@TempDir Path dir) throws Exception {
+        assertEquals(4, CacheFile.VERSION);
+        Path file = dir.resolve("DIM0.phc");
+        // a file of format 3 has looks whose edges came from covered faces
+        CacheFile.write(file, 42L, filled().snapshot(1));
+        byte[] three = Files.readAllBytes(file);
+        three[7] = 3;
+        Files.write(file, three);
+        CacheFile.Result before = CacheFile.read(file, 42L);
+        assertNull(before.snapshot);
+        assertTrue(before.problem.contains("format 3"), before.problem);
+        writeFormat1(file, 42L, filled().snapshot(1));
+        CacheFile.Result old = CacheFile.read(file, 42L);
+        assertNull(old.snapshot);
+        assertTrue(old.problem.contains("format 1"), old.problem);
+        // the same content under the number of the new format is not taken for a file of that format
+        byte[] bytes = Files.readAllBytes(file);
+        bytes[7] = (byte) CacheFile.VERSION;
+        Files.write(file, bytes);
+        CacheFile.Result disguised = CacheFile.read(file, 42L);
+        assertNull(disguised.snapshot);
+        assertNotNull(disguised.problem);
+        // the next save replaces it
+        CacheFile.write(file, 42L, filled().snapshot(1));
+        assertEquals(40, CacheFile.read(file, 42L).snapshot.facts.size());
+    }
+
+    @Test
+    void factsOutOfRangeAreRefused(@TempDir Path dir) throws Exception {
+        Path file = dir.resolve("DIM0.phc");
+        LookFacts[] bad = {
+            new LookFacts(8, -1, 1f, 0f, 0f, 0f, -1, 0f, -1, null, null),
+            new LookFacts(0, -1, Float.NaN, 0f, 0f, 0f, -1, 0f, -1, null, null),
+            new LookFacts(3, -1, 1f, 0f, 0f, -1f, -1, 0f, -1, null, null) };
+        for (LookFacts facts : bad) {
+            LookCache cache = new LookCache(1000, 1 << 24);
+            cache.putLook(7, 100, model(1));
+            cache.put(1, section(5, 3, 1));
+            cache.putFacts(7, 100, facts, 1);
+            CacheFile.write(file, 42L, cache.snapshot(1));
+            CacheFile.Result result = CacheFile.read(file, 42L);
+            assertNull(result.snapshot);
+            assertTrue(result.problem.contains("look facts"), result.problem);
+        }
     }
 
     @Test
     void otherSignatureOrVersionIsIgnored(@TempDir Path dir) throws Exception {
         Path file = dir.resolve("DIM0.phc");
-        CacheFile.write(file, 42L, filled().snapshot());
+        CacheFile.write(file, 42L, filled().snapshot(1));
         CacheFile.Result other = CacheFile.read(file, 43L);
         assertNull(other.snapshot);
         assertTrue(other.problem.contains("other mods"), other.problem);
@@ -179,7 +348,7 @@ class LookCacheTest {
     @Test
     void damagedFilesAreIgnored(@TempDir Path dir) throws Exception {
         Path file = dir.resolve("DIM0.phc");
-        CacheFile.write(file, 42L, filled().snapshot());
+        CacheFile.write(file, 42L, filled().snapshot(1));
         byte[] good = Files.readAllBytes(file);
         Random random = new Random(8);
         int refused = 0;

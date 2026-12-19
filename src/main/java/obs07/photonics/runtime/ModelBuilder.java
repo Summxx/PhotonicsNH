@@ -8,9 +8,12 @@ import com.gtnewhorizon.gtnhlib.client.renderer.CapturingTessellator;
 import com.gtnewhorizon.gtnhlib.client.renderer.TessellatorManager;
 import com.gtnewhorizon.gtnhlib.client.renderer.cel.model.quad.ModelQuadViewMutable;
 
+import net.coderbot.iris.texture.pbr.PBRTextureManager;
 import net.minecraft.block.Block;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.renderer.RenderBlocks;
+import net.minecraft.client.renderer.texture.ITextureObject;
+import net.minecraft.client.renderer.texture.TextureMap;
 import net.minecraft.client.settings.GameSettings;
 import net.minecraft.init.Blocks;
 import net.minecraft.util.IIcon;
@@ -22,6 +25,7 @@ import obs07.photonics.rt.Canonical;
 import obs07.photonics.rt.Fingerprint;
 import obs07.photonics.rt.Glow;
 import obs07.photonics.rt.GlowArea;
+import obs07.photonics.rt.LookFacts;
 import obs07.photonics.rt.VoxelColor;
 import obs07.photonics.rt.Voxelizer;
 import obs07.photonics.shader.Tuning;
@@ -36,9 +40,10 @@ final class ModelBuilder {
     private final FakeAccess alone = new FakeAccess();
     private final WorldView view = new WorldView();
     private final Voxelizer voxelizer = new Voxelizer();
-    private final AtlasReader atlas = new AtlasReader(false);
+    private final Perf perf;
+    private final AtlasReader atlas;
     // the specular atlas the loader builds next to the block atlas, when the pack uses one
-    private final AtlasReader specular = new AtlasReader(true);
+    private final AtlasReader specular;
     private final Fingerprint fingerprint = new Fingerprint();
     private final float[] shade = new float[6];
     private boolean calibrated;
@@ -47,12 +52,25 @@ final class ModelBuilder {
     // the quads of the last capture, block local
     private float[] qx = new float[256], qy = new float[256], qz = new float[256], qu = new float[256], qv = new float[256];
     private int[] qc = new int[256];
+    // per quad of the last capture: a face of the block that an opaque neighbour covers
+    private boolean[] qh = new boolean[64];
     private int quads;
+    // faces of the block with at least one covered quad in the last capture, one bit per face (see Voxelizer.face)
+    private int coveredFaces, coveredQuads;
+    // where the last capture asked for its neighbours
+    private IBlockAccess captureAccess;
+    private int captureX, captureY, captureZ;
     private final float[] x = new float[4], y = new float[4], z = new float[4], u = new float[4], v = new float[4];
     private final int[] color = new int[4];
 
     int built, fallbacks, failures;
     private int logged;
+
+    ModelBuilder(Perf perf) {
+        this.perf = perf;
+        atlas = new AtlasReader(false, perf);
+        specular = new AtlasReader(true, perf);
+    }
 
     void reset() {
         atlas.reset();
@@ -127,30 +145,43 @@ final class ModelBuilder {
         }
     }
 
+    // the quads, and the faces neighbours cover: those decide which face keeps an edge voxel (see voxels())
     long fingerprint() {
-        return fingerprint.value();
+        long value = fingerprint.value();
+        // all covered: the faces are drawn in their own order, as with none
+        if (coveredFaces == 0 || coveredQuads == quads) return value;
+        long h = (value ^ coveredFaces * 0xC2B2AE3D27D4EB4FL) * 0x9E3779B97F4A7C15L;
+        h ^= h >>> 31;
+        return h == 0 ? 1 : h;
     }
 
     long[] sortedQuads() {
         return fingerprint.sortedQuads();
     }
 
-    // voxel model of the last capture, null when no voxel was filled
+    // voxel model of the last capture, null when no voxel was filled. A voxel on an edge belongs to two faces and
+    // keeps the first one drawn: faces an opaque neighbour covers come last, so that the face that is seen has its own edges
     int[] voxels() {
+        long start = System.nanoTime();
         voxelizer.begin();
-        for (int q = 0; q < quads; q++) {
-            int o = q * 4;
-            for (int i = 0; i < 4; i++) {
-                x[i] = qx[o + i];
-                y[i] = qy[o + i];
-                z[i] = qz[o + i];
-                u[i] = qu[o + i];
-                v[i] = qv[o + i];
-                color[i] = qc[o + i];
+        for (int pass = 0; pass < 2; pass++) {
+            for (int q = 0; q < quads; q++) {
+                if (qh[q] != (pass == 1)) continue;
+                int o = q * 4;
+                for (int i = 0; i < 4; i++) {
+                    x[i] = qx[o + i];
+                    y[i] = qy[o + i];
+                    z[i] = qz[o + i];
+                    u[i] = qu[o + i];
+                    v[i] = qv[o + i];
+                    color[i] = qc[o + i];
+                }
+                voxelizer.quad(x, y, z, u, v, color, shade, atlas);
             }
-            voxelizer.quad(x, y, z, u, v, color, shade, atlas);
         }
-        return voxelizer.filled() > 0 ? voxelizer.finish() : null;
+        int[] model = voxelizer.filled() > 0 ? voxelizer.finish() : null;
+        perf.count("voxels", System.nanoTime() - start);
+        return model;
     }
 
     // for blocks only a tile entity renderer draws: bounds and colour as they are at that place
@@ -234,6 +265,11 @@ final class ModelBuilder {
     // draws the block into the capturing tessellator and keeps its quads, block local; returns their number
     private int capture(IBlockAccess access, Block block, int bx, int by, int bz) {
         quads = 0;
+        coveredFaces = coveredQuads = 0;
+        captureAccess = access;
+        captureX = bx;
+        captureY = by;
+        captureZ = bz;
         fingerprint.begin();
         GameSettings settings = Minecraft.getMinecraft().gameSettings;
         int smoothLighting = settings.ambientOcclusion;
@@ -256,6 +292,7 @@ final class ModelBuilder {
             for (int i = 0, n = captured.size(); i < n; i++) store(captured.get(i));
         } finally {
             settings.ambientOcclusion = smoothLighting;
+            captureAccess = null;
             release(tessellator, stopped);
         }
         return quads;
@@ -270,6 +307,7 @@ final class ModelBuilder {
             qu = Arrays.copyOf(qu, size);
             qv = Arrays.copyOf(qv, size);
             qc = Arrays.copyOf(qc, size);
+            qh = Arrays.copyOf(qh, size / 4);
         }
         int o = quads * 4;
         for (int i = 0; i < 4; i++) {
@@ -281,7 +319,27 @@ final class ModelBuilder {
             color[i] = qc[o + i] = quad.getColor(i);
         }
         fingerprint.quad(x, y, z, u, v, color);
+        qh[quads] = covered(o);
         quads++;
+    }
+
+    // a quad lying on a face of the block whose neighbour on that side is an opaque cube
+    private boolean covered(int o) {
+        IBlockAccess access = captureAccess;
+        if (access == null) return false;
+        int face = Voxelizer.boundaryFace(qx, qy, qz, o);
+        if (face < 0) return false;
+        int side = (face & 1) == 0 ? -1 : 1;
+        try {
+            Block neighbour = access.getBlock(captureX + (face < 2 ? side : 0), captureY + (face == 2 || face == 3 ? side : 0),
+                captureZ + (face > 3 ? side : 0));
+            if (neighbour == null || !neighbour.isOpaqueCube()) return false;
+        } catch (Throwable t) {
+            return false;
+        }
+        coveredFaces |= 1 << face;
+        coveredQuads++;
+        return true;
     }
 
     private void draw(IBlockAccess access, Block block, int bx, int by, int bz) {
@@ -407,13 +465,40 @@ final class ModelBuilder {
         return faces;
     }
 
+    private int measured;
+
+    // what glow() reads besides colours with the settings in use: LookFacts.EMISSION, AREA, SPECULAR
+    int measures() {
+        if (!Tuning.emissiveLights || !specular.usable()) return 0;
+        int measures = Tuning.emissiveArea ? LookFacts.EMISSION | LookFacts.AREA : LookFacts.EMISSION;
+        return specularLoaded() ? measures | LookFacts.SPECULAR : measures;
+    }
+
+    // whether the loader built a specular atlas for the block atlas: it hands out a blank texture when it did not
+    private static boolean specularLoaded() {
+        try {
+            ITextureObject blocks = Minecraft.getMinecraft().getTextureManager().getTexture(TextureMap.locationBlocksTexture);
+            PBRTextureManager loader = PBRTextureManager.INSTANCE;
+            return blocks != null
+                && loader.getOrLoadHolder(blocks.getGlTextureId()).getSpecularTexture() != loader.getHolder(-1).getSpecularTexture();
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
+    // what the last glow() read
+    int measured() {
+        return measured;
+    }
+
     // What the texels of the last capture say about the light the block gives. The result is reused by
     // the next call.
     Glow glow() {
         glow.clear();
         faces.clear();
-        boolean emission = Tuning.emissiveLights && specular.usable();
-        boolean area = emission && Tuning.emissiveArea;
+        measured = measures();
+        boolean emission = (measured & LookFacts.EMISSION) != 0;
+        boolean area = (measured & LookFacts.AREA) != 0;
         for (int q = 0; q < quads; q++) {
             int o = q * 4;
             float ax = qx[o + 2] - qx[o], ay = qy[o + 2] - qy[o], az = qz[o + 2] - qz[o];

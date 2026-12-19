@@ -118,9 +118,9 @@ public final class FrameTimer {
             if (!pending[i]) continue;
             int n = counts[i];
             if (GL15.glGetQueryObjecti(queries[i][n - 1], GL15.GL_QUERY_RESULT_AVAILABLE) == 0) continue;
-            long previous = GL33.glGetQueryObjecti64(queries[i][0], GL15.GL_QUERY_RESULT);
+            long previous = GL33.glGetQueryObjectui64(queries[i][0], GL15.GL_QUERY_RESULT);
             for (int m = 1; m < n; m++) {
-                long now = GL33.glGetQueryObjecti64(queries[i][m], GL15.GL_QUERY_RESULT);
+                long now = GL33.glGetQueryObjectui64(queries[i][m], GL15.GL_QUERY_RESULT);
                 sum[parts[i][m - 1]] += Math.max(0, now - previous);
                 previous = now;
             }
